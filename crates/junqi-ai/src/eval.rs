@@ -23,9 +23,6 @@ pub struct Weights {
     pub flag_danger: f32,
     /// Extra value for every enemy mine still on the board.
     pub eng: f32,
-    /// Penalty for attacking a square whose owner is unknown, scaled by the
-    /// value of the attacking piece. A 司令 must not gamble.
-    pub gamble: f32,
 }
 
 impl Default for Weights {
@@ -42,7 +39,6 @@ impl Default for Weights {
             hanging: 0.0,
             flag_danger: 0.0,
             eng: 0.0,
-            gamble: 0.0,
         }
     }
 }
@@ -71,7 +67,7 @@ impl Weights {
     }
 
     /// Named knobs that hill climbing is allowed to change.
-    pub const KNOBS: usize = 18;
+    pub const KNOBS: usize = 17;
 
     pub fn knob(&self, i: usize) -> f32 {
         match i {
@@ -91,8 +87,7 @@ impl Weights {
             13 => self.hq_guard,
             14 => self.hanging,
             15 => self.flag_danger,
-            16 => self.eng,
-            _ => self.gamble,
+            _ => self.eng,
         }
     }
 
@@ -115,8 +110,7 @@ impl Weights {
             13 => self.hq_guard = v,
             14 => self.hanging = v,
             15 => self.flag_danger = v,
-            16 => self.eng = v,
-            _ => self.gamble = v,
+            _ => self.eng = v,
         }
     }
 }

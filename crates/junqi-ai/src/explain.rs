@@ -24,22 +24,22 @@ pub struct Explain {
     pub wins: u32,
 }
 
-/// The best enemy answer to `mv`, by our material after it.
-fn worst_reply(g: &Game, team: u8, w: &Weights) -> Option<(Mv, u8)> {
-    if g.status != Status::Playing || g.teams[g.turn as usize] == team {
-        return None;
+/// Can an enemy piece take the piece we just moved to `node`? Only the moved
+/// piece counts: counting *any* enemy capture on the board made every quiet
+/// move look like it "gets eaten next move".
+fn reply_takes(g: &Game, team: u8, node: u32, mine: u8) -> bool {
+    if g.status != Status::Playing || g.code[node as usize] != mine {
+        return false;
     }
-    let mut best: Option<(Mv, u8, f32)> = None;
-    for mv in g.legal_moves() {
-        let taken = g.code[mv.to as usize];
-        let mut c = g.clone_light();
-        c.apply(mv);
-        let v = terms(&c, team, w).material;
-        if best.map(|(_, _, b)| v < b).unwrap_or(true) {
-            best = Some((mv, taken, v));
+    for p in 0..4u8 {
+        if !g.seats[p as usize] || !g.alive[p as usize] || g.teams[p as usize] == team {
+            continue;
+        }
+        if g.moves_for(p).iter().any(|m| m.to == node) {
+            return true;
         }
     }
-    best.map(|(mv, taken, _)| (mv, taken))
+    false
 }
 
 pub fn explain(
@@ -99,10 +99,9 @@ pub fn explain(
         } else {
             out.quiet += 1;
         }
-        if let Some((_, eaten)) = worst_reply(&c, team, w) {
-            if eaten != EMPTY && eaten != FLAG {
-                add(&mut out.losses, eaten);
-            }
+        let mine = g.code[mv.from as usize];
+        if reply_takes(&c, team, mv.to, mine) {
+            add(&mut out.losses, mine);
         }
     }
     out
