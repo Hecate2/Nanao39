@@ -111,6 +111,31 @@ fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
             b.deaths = true;
             Box::new(b)
         }
+        "pimc3dp" => {
+            let mut b = PimcBot::new(seed, w, 3, 2);
+            b.deaths = true;
+            Box::new(b)
+        }
+        "pimc1dp" => {
+            let mut b = PimcBot::new(seed, w, 1, 4);
+            b.deaths = true;
+            Box::new(b)
+        }
+        "pimc2s8dp" => {
+            let mut b = PimcBot::new(seed, w, 2, 8);
+            b.deaths = true;
+            Box::new(b)
+        }
+        "pimc2l1" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.layout_tries = 1;
+            Box::new(b)
+        }
+        "pimc2l20" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.layout_tries = 20;
+            Box::new(b)
+        }
         "pimc2nb" => {
             let mut b = PimcBot::new(seed, w, 2, 4);
             b.bounds = false;

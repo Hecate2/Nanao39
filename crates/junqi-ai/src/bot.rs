@@ -135,6 +135,8 @@ pub struct PimcBot {
     pub bounds: bool,
     /// Remove pieces known to have died from the enemy sampling pool.
     pub deaths: bool,
+    /// How many opening layouts to sample before keeping the best.
+    pub layout_tries: u32,
     pub rng: Rng,
 }
 
@@ -150,6 +152,7 @@ impl PimcBot {
             defensive_layout: false,
             bounds: true,
             deaths: true,
+            layout_tries: 5,
             rng: Rng::new(seed),
         }
     }
@@ -245,7 +248,7 @@ impl Bot for PimcBot {
         };
         let mut best = gen(rng);
         let mut best_score = layout_score(b, seat, &best, &self.w);
-        for _ in 0..4 {
+        for _ in 1..self.layout_tries.max(1) {
             let l = gen(rng);
             let s = layout_score(b, seat, &l, &self.w);
             if s > best_score {
