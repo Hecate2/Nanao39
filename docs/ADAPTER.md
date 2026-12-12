@@ -51,9 +51,10 @@ nodes[{id,c,o}], legal[[from,to]], events[{p,f,t,r}]`。
 | GET | `/api/board?map=four\|two` | 棋盘几何：点、公路、铁路、布阵点 |
 | GET | `/api/rooms` | 房间列表 |
 | POST | `/api/rooms` | 建房：`{map,vis,seats,quick,names}` |
+| POST | `/api/observe` | 建议模式：`{map,vis}`，所有座位由一个人输入，`state.report` 为 true |
 | POST | `/api/start` | `{room,key}` 开始（电脑自动布阵、人类没布阵则用推荐阵） |
 | POST | `/api/layout` | `{room,key,seat,layout}`；`layout:[]` 表示要服务器推荐 |
-| POST | `/api/move` | `{room,key,seat,from,to}` |
+| POST | `/api/move` | `{room,key,seat,from,to,result}`；`result` 只在建议模式需要 |
 | POST | `/api/advice` | `{room,key,seat}` 建议模式下要一步 |
 | GET | `/api/state?room=&seat=` | 该座位视角的状态 |
 
@@ -62,12 +63,21 @@ nodes[{id,c,o}], legal[[from,to]], events[{p,f,t,r}]`。
 `/api/state` 返回 `{room,map,vis,version,phase,seats[],nodes[],legal[],
 events[],turn,winner}`，与 JSON 行协议的字段一致，另外带座位信息。
 
+`result` 取值：`auto`（默认，双方子的信息都知道时由引擎判）、`win`（吃掉对手）、
+`lose`（自己被杀）、`both`（兑子）、`flag`（扛旗，对方出局）。
+
+建议模式里 AI 只知道自己的 25 个子和所有子的位置，其余子的身份由
+`/api/advice` 现场采样。用 `/api/layout` 把自己的真实布阵提交进去
+（`layout` 为 `[{node,code}]`），建议才准。
+
 ## 三、外部程序还要什么
 
 - **棋谱**：`events` 已经足够复盘（每手的起点、终点、结果）。
 - **完整信息**（例如训练、分析）：把 `vis` 设为 `all`，`nodes` 里就有全部棋子。
 - **裁判模式**：一个 key 可以对任意座位发 `move`，只要轮到他走。
-  浏览器界面的“可代打全桌”就是这个用法。
+  浏览器界面的“代打全桌”就是这个用法。
+- **现场建议**：`/api/observe` 建一个房间，按实际对局逐步发 `move` 并带上
+  `result`，随时对任何一个座位（包括自己）要 `/api/advice`。
 
 ## Python 示例
 

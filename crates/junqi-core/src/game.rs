@@ -46,6 +46,29 @@ pub enum Status {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Reported {
+    /// Both pieces are known, let the engine decide.
+    Auto,
+    Win,
+    Lose,
+    Both,
+    Flag,
+}
+
+impl Reported {
+    pub fn parse(s: &str) -> Option<Reported> {
+        match s {
+            "auto" | "" => Some(Reported::Auto),
+            "win" | "ate" => Some(Reported::Win),
+            "lose" | "eaten" => Some(Reported::Lose),
+            "both" | "trade" => Some(Reported::Both),
+            "flag" => Some(Reported::Flag),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Mv {
     pub from: u32,
     pub to: u32,
@@ -331,12 +354,35 @@ impl Game {
 
     /// Apply a legal move and update the status. Returns what happened.
     pub fn apply(&mut self, mv: Mv) -> Hist {
+        self.resolve(mv, None).expect("legal move")
+    }
+
+    /// Apply a move whose fight result was decided outside the engine. This is
+    /// what advice mode uses when the other pieces are not known: the user
+    /// reports "won", "lost", "both died" or "flag taken".
+    pub fn apply_reported(&mut self, mv: Mv, rep: Reported) -> Result<Hist, String> {
+        let forced = match rep {
+            Reported::Auto => None,
+            Reported::Win => Some(Fight::AttackerWins),
+            Reported::Lose => Some(Fight::DefenderWins),
+            Reported::Both => Some(Fight::BothDie),
+            Reported::Flag => Some(Fight::FlagTaken),
+        };
+        self.resolve(mv, forced)
+    }
+
+    fn resolve(&mut self, mv: Mv, forced: Option<Fight>) -> Result<Hist, String> {
         let from = mv.from as usize;
         let to = mv.to as usize;
         let p = self.turn;
         let att = self.code[from];
         let def = self.code[to];
-        debug_assert!(att != EMPTY && self.owner[from] == p);
+        if att == EMPTY || self.owner[from] != p {
+            return Err("no piece of the player to move".into());
+        }
+        if forced.is_some() && def == EMPTY {
+            return Err("target square is empty".into());
+        }
         let mut h = Hist {
             player: p,
             from: mv.from,
@@ -360,7 +406,7 @@ impl Game {
             self.quiet += 1;
             h.fight = Fight::Moved;
         } else {
-            let f = fight(att, def);
+            let f = forced.unwrap_or_else(|| fight(att, def));
             h.fight = f;
             self.quiet = 0;
             match f {
@@ -398,7 +444,7 @@ impl Game {
         }
         self.history.push(h);
         self.end_turn();
-        h
+        Ok(h)
     }
 
     fn team_has_piece(&self, t: u8) -> bool {
@@ -766,6 +812,39 @@ mod tests {
         assert_eq!(h.fight, Fight::DefenderWins);
         assert_eq!(g.code[mine as usize], MINE);
         assert_eq!(g.known[mine as usize], MINE, "surviving mine is revealed");
+    }
+
+    #[test]
+    fn reported_fights_override_the_engine() {
+        // Advice mode: the other pieces are unknown, so the user reports the
+        // result and the engine has to take it as given.
+        let mut g = game_with(MapKind::Two, Visibility::Dark, [true, false, true, false]);
+        let target = g.b.node(2, 6, 1);
+        let near = g.b.node(2, 5, 1);
+        g.force_place(2, target, CIC);
+        g.force_place(0, near, ENG);
+        g.turn = 0;
+        let mv = g.moves_for(0).into_iter().find(|m| m.to == target).unwrap();
+        let h = g.apply_reported(mv, Reported::Win).unwrap();
+        assert_eq!(h.fight, Fight::AttackerWins);
+        assert_eq!(g.code[target as usize], ENG);
+        assert_eq!(g.owner[target as usize], 0);
+        assert_eq!(g.code[near as usize], EMPTY);
+
+        // The other direction: the attacker dies and the defender stays put.
+        let mut g = game_with(MapKind::Two, Visibility::Dark, [true, false, true, false]);
+        let target = g.b.node(2, 6, 1);
+        let near = g.b.node(2, 5, 1);
+        g.force_place(2, target, ENG);
+        g.force_place(0, near, CIC);
+        g.turn = 0;
+        let mv = g.moves_for(0).into_iter().find(|m| m.to == target).unwrap();
+        let h = g.apply_reported(mv, Reported::Lose).unwrap();
+        assert_eq!(h.fight, Fight::DefenderWins);
+        assert_eq!(g.code[near as usize], EMPTY);
+        assert_eq!(g.code[target as usize], ENG);
+        assert_eq!(g.owner[target as usize], 2);
+        assert_eq!(g.turn, 2, "turn passes after the reported fight");
     }
 
     #[test]

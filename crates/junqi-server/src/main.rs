@@ -287,6 +287,34 @@ fn handle(mut s: TcpStream, rooms: &Rooms, web: &str) {
             let seat = q("seat").and_then(|v| v.parse::<u8>().ok());
             json_resp(&mut s, &room.state(seat));
         }
+        ("POST", "/api/observe") => {
+            let map = MapKind::parse(&f("map").unwrap_or_else(|| "four".into()))
+                .unwrap_or(MapKind::Four);
+            let vis = Visibility::parse(&f("vis").unwrap_or_else(|| "dark".into()))
+                .unwrap_or(Visibility::Dark);
+            let id = random_token(4);
+            let key = random_token(8);
+            let seats = [
+                Seat::human("我"),
+                Seat::human("东"),
+                Seat::human("南"),
+                Seat::human("西"),
+            ];
+            let room = Room::observed(&id, &key, map, vis, seats);
+            let state = room.state(Some(0));
+            let out = Json::obj(vec![
+                ("room", Json::str(&id)),
+                ("key", Json::str(&key)),
+                ("state", state),
+            ]);
+            {
+                let mut global = rooms.lock().unwrap();
+                let now = now_ms();
+                global.retain(|_, r| r.created + 6 * 3600 * 1000 > now);
+                global.insert(id.clone(), room);
+            }
+            json_resp(&mut s, &out);
+        }
         ("POST", "/api/quickstart") | ("POST", "/api/start") => {
             let rid = f("room").unwrap_or_default();
             let mut global = rooms.lock().unwrap();
@@ -340,7 +368,12 @@ fn handle(mut s: TcpStream, rooms: &Rooms, web: &str) {
                 let mut rng = Rng::new(now_ms() | 1);
                 layout = junqi_core::heuristic_layout(&room.board, seat as u8, &mut rng, 1);
             }
-            match room.set_layout(seat, layout) {
+            let res = if room.report {
+                room.set_own_layout(seat, &layout)
+            } else {
+                room.set_layout(seat, layout)
+            };
+            match res {
                 Ok(()) => json_resp(&mut s, &room.state(Some(seat as u8))),
                 Err(e) => fail(&mut s, "400 Bad Request", &e),
             }
@@ -360,7 +393,8 @@ fn handle(mut s: TcpStream, rooms: &Rooms, web: &str) {
                     return fail(&mut s, "403 Forbidden", "bad key");
                 }
             }
-            match room.apply(seat, from, to) {
+            let rep = Reported::parse(&f("result").unwrap_or_default()).unwrap_or(Reported::Auto);
+            match room.apply_with(seat, from, to, rep) {
                 Ok(()) => json_resp(&mut s, &room.state(Some(seat))),
                 Err(e) => fail(&mut s, "400 Bad Request", &e),
             }

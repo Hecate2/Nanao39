@@ -64,6 +64,7 @@
         <option value="ai1v1">四国地图 1v1：我（北）对电脑（南）</option>
         <option value="hot2">两国地图 1v1：我（北）对电脑（南）</option>
         <option value="show">观战：4 台电脑自动对局</option>
+        <option value="observe">建议模式：输入真实对局，AI 只给我的座位出主意</option>
         <option value="online">联机房间（空位等人加入）</option>
       </select>
       <label>电脑强度</label>
@@ -91,6 +92,21 @@
     </div>
     <div class="row"><button id="btnJoin" class="primary">加入</button></div>
     <div id="lobbyMsg" class="msg"></div>
+  </div>
+</div>
+
+<div id="result" class="modal hidden">
+  <div class="modal-body">
+    <h2>这一手的结果</h2>
+    <p id="resultInfo" class="dim"></p>
+    <p class="dim">建议模式下 AI 不知道别人的子，所以由你告诉它结果。</p>
+    <div class="row">
+      <button data-res="win" class="primary">吃掉对手</button>
+      <button data-res="lose">被吃掉</button>
+      <button data-res="both">兑子</button>
+      <button data-res="flag">扛旗（对方出局）</button>
+      <button data-res="cancel" class="ghost">取消</button>
+    </div>
   </div>
 </div>
 

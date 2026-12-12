@@ -74,6 +74,9 @@ pub struct Room {
     pub version: u64,
     pub created: u64,
     pub bot_ms: u64,
+    /// Advice mode: the other pieces are unknown and the user reports each
+    /// fight result. The engine only knows the operator's own layout.
+    pub report: bool,
 }
 
 fn now_ms() -> u64 {
@@ -97,7 +100,51 @@ impl Room {
             version: 1,
             created: now_ms(),
             bot_ms: 0,
+            report: false,
         }
+    }
+
+    /// A room for advising on a real game: every seat is controlled by the
+    /// operator, and every piece starts as an unknown mobile placeholder.
+    pub fn observed(id: &str, key: &str, map: MapKind, vis: Visibility, seats: [Seat; 4]) -> Room {
+        let mut r = Room::new(id, key, map, vis, seats);
+        r.report = true;
+        let mut mask = [false; 4];
+        for p in 0..4 {
+            mask[p] = r.board.camp_exists[p];
+        }
+        let mut g = Game::with_seats(r.board.clone(), vis, mask);
+        for p in 0..4 {
+            if !r.board.camp_exists[p] {
+                continue;
+            }
+            for &n in &r.board.setup[p] {
+                g.force_place(p as u8, n, ENG);
+            }
+        }
+        r.game = Some(g);
+        r
+    }
+
+    /// Replace one seat's pieces in an advice room (the operator's own layout).
+    pub fn set_own_layout(&mut self, seat: usize, layout: &[(u32, u8)]) -> Result<(), String> {
+        if !self.board.camp_exists[seat] {
+            return Err("no such seat".into());
+        }
+        let g = self.game.as_mut().ok_or("game not started")?;
+        for &(n, c) in layout {
+            if !self.board.setup[seat].contains(&n) {
+                return Err(format!("node {} is not a setup point", n));
+            }
+            if c == EMPTY || c as usize >= NUM_CODES {
+                return Err(format!("bad piece code {}", c));
+            }
+            g.code[n as usize] = c;
+            g.owner[n as usize] = seat as u8;
+            g.known[n as usize] = EMPTY;
+        }
+        self.version += 1;
+        Ok(())
     }
 
     pub fn seat_mask(&self) -> [bool; 4] {
@@ -178,6 +225,17 @@ impl Room {
     }
 
     pub fn apply(&mut self, seat: u8, from: u32, to: u32) -> Result<(), String> {
+        self.apply_with(seat, from, to, Reported::Auto)
+    }
+
+    pub fn apply_with(
+        &mut self,
+        seat: u8,
+        from: u32,
+        to: u32,
+        rep: Reported,
+    ) -> Result<(), String> {
+        let report = self.report;
         let g = self.game.as_mut().ok_or("game not started")?;
         if g.status != Status::Playing {
             return Err("game is over".into());
@@ -189,7 +247,11 @@ impl Room {
         if !g.is_legal(mv) {
             return Err("illegal move".into());
         }
-        g.apply(mv);
+        if report {
+            g.apply_reported(mv, rep)?;
+        } else {
+            g.apply(mv);
+        }
         self.version += 1;
         self.advance_bots(6);
         Ok(())
@@ -269,6 +331,7 @@ impl Room {
         out.push(("vis", Json::str(self.vis.name())));
         out.push(("version", Json::num(self.version as f64)));
         out.push(("bot_ms", Json::num(self.bot_ms as f64)));
+        out.push(("report", Json::Bool(self.report)));
         let seats: Vec<Json> = (0..4)
             .map(|p| {
                 Json::obj(vec![

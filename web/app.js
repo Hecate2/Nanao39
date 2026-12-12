@@ -207,7 +207,12 @@ function render() {
     return;
   }
 
-  $("hint").textContent = S.sel != null ? "点绿色圆点走子，或点别处取消。" : "点自己的棋子看可走位置。";
+  $("hint").textContent =
+    S.sel != null
+      ? "点绿色圆点走子，或点别处取消。"
+      : st.report
+        ? "点当前该走那一方的棋子，再点目标格；吃到子时选结果。"
+        : "点自己的棋子看可走位置。";
   const turn = st.turn;
   const myTurn = turn === S.viewer;
   $("phaseTitle").textContent =
@@ -230,6 +235,22 @@ function render() {
   const acts = $("actions");
   acts.innerHTML = "";
   if (st.phase !== "playing") addBtn(acts, "再来一局", () => openLobby(), true);
+  if (st.report && st.ply === 0 && !S.setupMode) {
+    addBtn(acts, "输入我方布阵", () => {
+      S.setupMode = true;
+      S.setup = (st.nodes || []).filter(n => n.o === S.seat).map(n => [n.id, n.c]);
+      S.sel = null;
+      render();
+    });
+  }
+  if (S.setupMode) {
+    addBtn(acts, "完成布阵", async () => {
+      await api("/api/layout", { room: S.room, key: S.key, seat: S.seat, layout: S.setup });
+      S.setupMode = false;
+      S.setup = null;
+      await refresh();
+    }, true);
+  }
   addBtn(acts, "刷新", () => refresh());
 
   const logs = (st.events || []).map(e => {
@@ -300,7 +321,7 @@ function shuffle(a) {
 async function onBoardClick(id) {
   const st = S.state;
   if (!st) return;
-  if (st.phase === "setup") {
+  if (st.phase === "setup" || S.setupMode) {
     if (!S.setup) S.setup = (st.nodes || []).filter(n => n.o === S.seat).map(n => [n.id, n.c]);
     const i = S.setup.findIndex(p => p[0] === id);
     if (i < 0) return;
@@ -308,7 +329,7 @@ async function onBoardClick(id) {
     if (S.swapIdx === i) { S.swapIdx = null; S.sel = null; render(); return; }
     const other = S.swapIdx;
     const a = S.setup[i], b = S.setup[other];
-    const na = { ...nodeInfo(a[0]), }, nb = { ...nodeInfo(b[0]) };
+    const na = nodeInfo(a[0]), nb = nodeInfo(b[0]);
     if (!allowed(nb, a[1]) || !allowed(na, b[1])) {
       alert("这个交换会违反布阵规则：军旗只能在大本营，地雷只能在后两排，炸弹不能在一线。");
       return;
@@ -326,7 +347,14 @@ async function onBoardClick(id) {
   if (S.sel != null) {
     const legal = (st.legal || []).some(([f, t]) => f === S.sel && t === id);
     if (legal) {
-      await doMove(S.sel, id);
+      const target = (st.nodes || []).find(n => n.id === id);
+      let result = "auto";
+      if (st.report && target) {
+        const pick = await askResult(S.sel, id);
+        if (!pick) return;
+        result = pick;
+      }
+      await doMove(S.sel, id, result);
       return;
     }
   }
@@ -350,10 +378,26 @@ function allowed(node, code) {
   return true;
 }
 
-async function doMove(from, to) {
+function askResult(from, to) {
+  return new Promise(resolve => {
+    const box = $("result");
+    $("resultInfo").textContent = `${from} → ${to}`;
+    box.classList.remove("hidden");
+    const done = v => {
+      box.classList.add("hidden");
+      box.querySelectorAll("button").forEach(b => (b.onclick = null));
+      resolve(v === "cancel" ? null : v);
+    };
+    box.querySelectorAll("button").forEach(b => {
+      b.onclick = () => done(b.getAttribute("data-res"));
+    });
+  });
+}
+
+async function doMove(from, to, result) {
   S.busy = true;
   try {
-    const st = await api("/api/move", { room: S.room, key: S.key, seat: S.state.turn, from, to });
+    const st = await api("/api/move", { room: S.room, key: S.key, seat: S.state.turn, from, to, result: result || "auto" });
     S.state = st;
     S.sel = null;
     S.advice = null;
@@ -415,6 +459,24 @@ async function createRoom() {
   else if (mode === "ai1v1") seats = ["human", "open", `bot:${bot}`, "open"];
   else if (mode === "hot2") seats = ["human", "open", `bot:${bot}`, "open"];
   else if (mode === "show") seats = [`bot:${bot}`, `bot:${bot}`, `bot:${bot}`, `bot:${bot}`];
+  else if (mode === "observe") {
+    try {
+      const res = await api("/api/observe", { map, vis });
+      S.room = res.room; S.key = res.key; S.seat = 0; S.viewer = 0;
+      S.sel = null; S.advice = null; S.setup = null; S.swapIdx = null; S.setupMode = false;
+      S.state = res.state;
+      localStorage.setItem("junqi.room", JSON.stringify({ room: S.room, key: S.key, seat: 0, viewer: 0 }));
+      S.board = await api(`/api/board?map=${res.state.map}`);
+      S.geom = buildGeom(S.board);
+      await api("/api/layout", { room: S.room, key: S.key, seat: 0, layout: [] });
+      closeLobby();
+      window.scrollTo(0, 0);
+      await refresh();
+    } catch (e) {
+      $("lobbyMsg").textContent = e.message;
+    }
+    return;
+  }
   else { seats = ["human", "open", "open", "open"]; quick = false; }
   if (mode !== "show") quick = false;
   const realMap = mode === "hot2" ? "two" : map;
