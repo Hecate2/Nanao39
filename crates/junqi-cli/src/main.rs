@@ -32,10 +32,42 @@ fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
         "mcts" => Box::new(MctsBot::new(seed, 150, w)),
         "pimc1" => Box::new(PimcBot::new(seed, w, 1, 4)),
         "pimc2" => Box::new(PimcBot::new(seed, w, 2, 4)),
-        "pimc2t" => Box::new(PimcBot::new(seed, Weights::tuned(), 2, 4)),
-        "pimc2p" => Box::new(PimcBot::plain(seed, w, 2, 4)),
         "pimc3" => Box::new(PimcBot::new(seed, w, 3, 2)),
-        "pimc3t" => Box::new(PimcBot::new(seed, Weights::tuned(), 3, 2)),
+        "pimc2s8" => Box::new(PimcBot::new(seed, w, 2, 8)),
+        "pimc1d" => {
+            let mut b = PimcBot::new(seed, w, 1, 4);
+            b.defensive_layout = true;
+            Box::new(b)
+        }
+        "pimc2d" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.defensive_layout = true;
+            Box::new(b)
+        }
+        "pimc1s16" => Box::new(PimcBot::new(seed, w, 1, 16)),
+        "pimc1s32" => Box::new(PimcBot::new(seed, w, 1, 32)),
+        "pimc1s64" => Box::new(PimcBot::new(seed, w, 1, 64)),
+        "pimc3s6" => Box::new(PimcBot::new(seed, w, 3, 6)),
+        "pimc4s4" => Box::new(PimcBot::new(seed, w, 4, 4)),
+        // Ablations, for measuring what each part is worth.
+        "pimc2nq" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.quiet = false;
+            Box::new(b)
+        }
+        "pimc2w" => Box::new(PimcBot::new(seed, Weights::flat(), 2, 4)),
+        "pimc2m" => Box::new(PimcBot::new(seed, Weights::mild(), 2, 4)),
+        "pimc1h" => {
+            let mut b = PimcBot::new(seed, w, 1, 4);
+            b.fixed_layout = true;
+            Box::new(b)
+        }
+        "pimc3h" => {
+            let mut b = PimcBot::new(seed, w, 3, 2);
+            b.fixed_layout = true;
+            Box::new(b)
+        }
+
         other => panic!("unknown bot {}", other),
     }
 }
@@ -48,6 +80,7 @@ fn main() {
         "match" => match_pair(&args),
         "team" => team_match(&args),
         "train" => train(&args),
+        "tune" => tune(&args),
         "play" => play(&args),
         "adapter" => adapter::run(),
         _ => {
@@ -56,6 +89,7 @@ fn main() {
             println!("  match  --a BOT --b BOT [--games N] [--map two|four] [--vis dark|all]");
             println!("  team   --a BOT --b BOT [--games N] [--vis dark|all]   (four players, two teams)");
             println!("  train  [--rounds N] [--games N] [--depth D] [--samples S] [--map two|four]");
+            println!("  tune   [--iters N] [--games N] [--depth D] [--samples S] [--map two|four]");
             println!("  play   [--map two|four] [--vis dark|all] [--seat 0|2] [--bot pimc2]");
             println!("  adapter   JSON line protocol on stdin/stdout (see docs/ADAPTER.md)");
         }
@@ -115,6 +149,13 @@ fn match_pair(args: &[String]) {
         st.ms_b,
         st.plies / st.games.max(1)
     );
+    println!(
+        "  ends: flag {} wipe {} draw {} maxply {}",
+        st.flag_wins,
+        st.wipes,
+        st.draws,
+        st.maxply
+    );
 }
 
 /// Four seat match: team A on north+south, team B on east+west.
@@ -157,6 +198,30 @@ fn team_match(args: &[String]) {
         dr,
         ms / games.max(1) as f64
     );
+}
+
+fn tune(args: &[String]) {
+    let cfg = TuneCfg {
+        iters: num(args, "--iters", 30),
+        games: num(args, "--games", 200),
+        depth: num(args, "--depth", 1),
+        samples: num(args, "--samples", 2),
+        map: MapKind::parse(&arg(args, "--map", "two")).expect("bad map"),
+        c: num(args, "--c", 0.15),
+        alpha: num(args, "--alpha", 0.06),
+    };
+    println!(
+        "tune iters={} games={} depth={} samples={} map={:?}",
+        cfg.iters, cfg.games, cfg.depth, cfg.samples, cfg.map
+    );
+    let seed: u64 = num(args, "--seed", 11u64);
+    let w = spsa(Weights::default(), &cfg, seed, |l| {
+        println!(
+            "iter {:>3}  score {:.3}  alpha {:.4}",
+            l.iter, l.score, l.alpha
+        );
+    });
+    println!("tuned: {}", to_source(&w));
 }
 
 fn train(args: &[String]) {

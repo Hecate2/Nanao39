@@ -222,7 +222,9 @@ impl Game {
         if c == EMPTY {
             return true;
         }
-        self.owner[t] != p && self.b.nk[t] != NodeKind::Camp
+        // No friendly fire: the ally is not a target.
+        let o = self.owner[t];
+        self.teams[o as usize] != self.teams[p as usize] && self.b.nk[t] != NodeKind::Camp
     }
 
     /// All legal moves for the player to move.
@@ -372,6 +374,7 @@ impl Game {
     }
 
     fn resolve(&mut self, mv: Mv, forced: Option<Fight>) -> Result<Hist, String> {
+        debug_assert!(self.is_legal(mv), "illegal move applied: {:?}", mv);
         let from = mv.from as usize;
         let to = mv.to as usize;
         let p = self.turn;
@@ -423,16 +426,12 @@ impl Game {
                     self.remove_piece(to);
                 }
                 Fight::AttackerWins => {
-                    let mine_was_here = def == MINE;
+                    let seen = self.known[from];
                     self.remove_piece(to);
                     self.code[to] = att;
                     self.owner[to] = p;
-                    self.known[to] = EMPTY;
+                    self.known[to] = seen;
                     self.remove_piece(from);
-                    if mine_was_here {
-                        // Engineer survived; everyone saw the mine.
-                        self.known[to] = EMPTY;
-                    }
                 }
                 Fight::DefenderWins => {
                     self.remove_piece(from);
@@ -546,25 +545,14 @@ impl Game {
 
     /// Sample a full position consistent with what `viewer` knows.
     pub fn determinize(&self, viewer: u8, rng: &mut Rng) -> Game {
-        self.determinize_inner(viewer, rng, true)
-    }
-
-    /// Same, but ignoring the move log (useful as an experiment baseline).
-    pub fn determinize_plain(&self, viewer: u8, rng: &mut Rng) -> Game {
-        self.determinize_inner(viewer, rng, false)
-    }
-
-    fn determinize_inner(&self, viewer: u8, rng: &mut Rng, use_history: bool) -> Game {
         let mut g = self.clone_light();
         // A piece that arrived at a point by moving cannot be a mine or the
         // flag: both never move. This uses the move log as a free belief
         // update and makes the sampled positions much more realistic.
         let mut last_arrival: [Option<u8>; MAX_NODES] = [None; MAX_NODES];
-        if use_history {
-            for h in &self.history {
-                last_arrival[h.from as usize] = Some(NOBODY);
-                last_arrival[h.to as usize] = Some(h.player);
-            }
+        for h in &self.history {
+            last_arrival[h.from as usize] = Some(NOBODY);
+            last_arrival[h.to as usize] = Some(h.player);
         }
         for p in 0..4u8 {
             if !self.seats[p as usize] || !self.alive[p as usize] {
@@ -812,6 +800,27 @@ mod tests {
         assert_eq!(h.fight, Fight::DefenderWins);
         assert_eq!(g.code[mine as usize], MINE);
         assert_eq!(g.known[mine as usize], MINE, "surviving mine is revealed");
+    }
+
+    #[test]
+    fn allies_are_not_targets() {
+        let b = Arc::new(Board::new(MapKind::Four));
+        let mut g = Game::with_seats(b.clone(), Visibility::Dark, [true; 4]);
+        let near = g.b.node(2, 5, 1);
+        let target = g.b.node(2, 6, 1);
+        g.force_place(0, near, CIC);
+        g.force_place(2, target, ENG);
+        g.turn = 0;
+        assert!(
+            !g.moves_for(0).iter().any(|m| m.to == target),
+            "seat 2 is the ally of seat 0"
+        );
+        // The player across the table is a target.
+        g.force_place(1, target, ENG);
+        g.clear_square(g.b.node(2, 6, 1));
+        g.force_place(1, target, ENG);
+        g.force_place(0, near, CIC);
+        assert!(g.moves_for(0).iter().any(|m| m.to == target));
     }
 
     #[test]

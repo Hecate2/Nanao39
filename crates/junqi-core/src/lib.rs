@@ -15,4 +15,4 @@ pub use piece::{
     FLAG, FULL_SET, MINE, NAMES, NUM_CODES, PLT, REG, SHORT,
 };
 pub use rng::Rng;
-pub use setup::{heuristic_layout, random_layout, validate};
+pub use setup::{defensive_layout, heuristic_layout, random_layout, validate};

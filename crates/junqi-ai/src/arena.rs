@@ -1,4 +1,8 @@
 //! Head to head games, used for benchmarks and for training.
+//!
+//! Matches are played in *pairs*: both games of a pair use the same two
+//! layouts and only swap the seats. That removes most of the luck of one
+//! layout, which matters a lot because a match is only a few dozen games.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -8,30 +12,48 @@ use junqi_core::*;
 use crate::bot::Bot;
 
 pub struct GameResult {
+    /// Winning team, if the game ended.
     pub winner: Option<u8>,
     pub plies: u32,
     pub ms_a: f64,
     pub ms_b: f64,
+    /// How the game ended, for diagnostics.
+    pub reason: &'static str,
 }
 
-/// One game between two bots on seat 0 (north) and seat 2 (south).
-pub fn play_game(
+fn end_reason(g: &Game, max_ply: u32) -> &'static str {
+    match g.status {
+        Status::Draw => "draw",
+        Status::Playing => "maxply",
+        Status::Finished { .. } => {
+            if g.ply >= max_ply {
+                "maxply"
+            } else if g.history.last().map(|h| h.fight == Fight::FlagTaken).unwrap_or(false) {
+                "flag"
+            } else {
+                "wipe"
+            }
+        }
+    }
+}
+
+/// One game between two bots on seat 0 (north) and seat 2 (south), with the
+/// given layouts, so both games of a pair can be identical.
+pub fn play_with(
     a: &mut dyn Bot,
     b: &mut dyn Bot,
     map: MapKind,
     vis: Visibility,
-    seed: u64,
+    la: &[(u32, u8)],
+    lb: &[(u32, u8)],
     max_ply: u32,
 ) -> GameResult {
     let board = Arc::new(Board::new(map));
-    let mut rng = Rng::new(seed);
-    let mut g = Game::with_seats(board.clone(), vis, [true, false, true, false]);
-    let la = a.layout(&board, 0, &mut rng);
-    let lb = b.layout(&board, 2, &mut rng);
-    for (n, c) in la {
+    let mut g = Game::with_seats(board, vis, [true, false, true, false]);
+    for &(n, c) in la {
         g.force_place(0, n, c);
     }
-    for (n, c) in lb {
+    for &(n, c) in lb {
         g.force_place(2, n, c);
     }
     let (mut ta, mut tb) = (0.0f64, 0.0f64);
@@ -66,7 +88,24 @@ pub fn play_game(
         plies: g.ply,
         ms_a: if na > 0 { ta / na as f64 } else { 0.0 },
         ms_b: if nb > 0 { tb / nb as f64 } else { 0.0 },
+        reason: end_reason(&g, max_ply),
     }
+}
+
+/// One game with fresh layouts from `a` and `b`.
+pub fn play_game(
+    a: &mut dyn Bot,
+    b: &mut dyn Bot,
+    map: MapKind,
+    vis: Visibility,
+    seed: u64,
+    max_ply: u32,
+) -> GameResult {
+    let board = Arc::new(Board::new(map));
+    let mut rng = Rng::new(seed);
+    let la = a.layout(&board, 0, &mut rng);
+    let lb = b.layout(&board, 2, &mut rng);
+    play_with(a, b, map, vis, &la, &lb, max_ply)
 }
 
 /// One four-player game: seats 0..3 (north, east, south, west).
@@ -114,6 +153,7 @@ pub fn play_game4(
         plies: g.ply,
         ms_a: avg,
         ms_b: avg,
+        reason: end_reason(&g, max_ply),
     }
 }
 
@@ -126,6 +166,9 @@ pub struct MatchStats {
     pub ms_a: f64,
     pub ms_b: f64,
     pub plies: u32,
+    pub flag_wins: u32,
+    pub wipes: u32,
+    pub maxply: u32,
 }
 
 impl MatchStats {
@@ -137,54 +180,73 @@ impl MatchStats {
     }
 }
 
-/// Play `games` games, alternating seats.
-pub fn match_bots(
-    a: &mut dyn Bot,
-    b: &mut dyn Bot,
+/// Play `games` games in pairs that share their layouts and swap seats.
+pub fn match_bots<'x>(
+    a: &'x mut dyn Bot,
+    b: &'x mut dyn Bot,
     map: MapKind,
     vis: Visibility,
     games: u32,
     seed: u64,
     max_ply: u32,
 ) -> MatchStats {
+    let board = Arc::new(Board::new(map));
     let mut st = MatchStats::default();
-    for i in 0..games {
-        let swap = i % 2 == 1;
-        let r = if !swap {
-            play_game(a, b, map, vis, seed + i as u64 * 7919, max_ply)
-        } else {
-            play_game(b, a, map, vis, seed + i as u64 * 7919, max_ply)
-        };
-        st.games += 1;
-        st.plies += r.plies;
-        match r.winner {
-            Some(0) => {
-                if swap {
-                    st.b_wins += 1
-                } else {
-                    st.a_wins += 1
-                }
+    let mut done = 0;
+    let mut pair = 0u64;
+    while done < games {
+        // Both games of a pair draw their layouts from the same seed, so the
+        // pair differs only in who sits north.
+        let pair_seed = seed + pair * 7919;
+        for swap in [false, true] {
+            if done >= games {
+                break;
             }
-            Some(_) => {
-                if swap {
-                    st.a_wins += 1
-                } else {
-                    st.b_wins += 1
-                }
+            let mut rng = Rng::new(pair_seed);
+            let (x, y) = if swap { (&mut *b, &mut *a) } else { (&mut *a, &mut *b) };
+            let l0 = x.layout(&board, 0, &mut rng);
+            let l2 = y.layout(&board, 2, &mut rng);
+            let r = play_with(x, y, map, vis, &l0, &l2, max_ply);
+            st.games += 1;
+            st.plies += r.plies;
+            match r.reason {
+                "flag" => st.flag_wins += 1,
+                "wipe" => st.wipes += 1,
+                "maxply" => st.maxply += 1,
+                _ => {}
             }
-            None => st.draws += 1,
+            // Team 0 is the north seat, which holds `x`: `a` in the first game
+            // of a pair and `b` in the swapped one.
+            let a_is_north = !swap;
+            match r.winner {
+                Some(0) => {
+                    if a_is_north {
+                        st.a_wins += 1
+                    } else {
+                        st.b_wins += 1
+                    }
+                }
+                Some(_) => {
+                    if a_is_north {
+                        st.b_wins += 1
+                    } else {
+                        st.a_wins += 1
+                    }
+                }
+                None => st.draws += 1,
+            }
+            if swap {
+                st.ms_a += r.ms_b;
+                st.ms_b += r.ms_a;
+            } else {
+                st.ms_a += r.ms_a;
+                st.ms_b += r.ms_b;
+            }
+            done += 1;
         }
-        if swap {
-            st.ms_a += r.ms_b;
-            st.ms_b += r.ms_a;
-        } else {
-            st.ms_a += r.ms_a;
-            st.ms_b += r.ms_b;
-        }
+        pair += 1;
     }
-    if st.games > 0 {
-        st.ms_a /= st.games as f64;
-        st.ms_b /= st.games as f64;
-    }
+    st.ms_a /= st.games as f64;
+    st.ms_b /= st.games as f64;
     st
 }

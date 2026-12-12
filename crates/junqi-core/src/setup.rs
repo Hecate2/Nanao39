@@ -243,6 +243,64 @@ pub fn heuristic_layout(b: &Board, player: u8, rng: &mut Rng, style: u8) -> Vec<
     layout
 }
 
+/// A layout built around a guarded flag: the two headquarters hold the flag
+/// and a piece, every road into the flag is covered by a mine or a bomb, and
+/// the big pieces wait in the middle rows.
+pub fn defensive_layout(b: &Board, player: u8, rng: &mut Rng) -> Vec<(u32, u8)> {
+    let mut layout = random_layout(b, player, rng);
+    let find = |l: &Vec<(u32, u8)>, c: u8| -> Vec<usize> {
+        l.iter()
+            .enumerate()
+            .filter(|(_, &(_, x))| x == c)
+            .map(|(i, _)| i)
+            .collect()
+    };
+    let flag_idx = find(&layout, FLAG)[0];
+    let flag = layout[flag_idx].0;
+    let mut guards: Vec<u32> = b.road[flag as usize]
+        .iter()
+        .copied()
+        .filter(|&n| b.setup[player as usize].contains(&n))
+        .collect();
+    rng.shuffle(&mut guards);
+    // Mines first: one on every road into the flag where possible.
+    for mi in find(&layout, MINE) {
+        let Some(n) = guards.pop() else { break };
+        if let Some(t) = layout.iter().position(|&(m, _)| m == n) {
+            swap_ok(b, &mut layout, mi, t);
+        }
+    }
+    // Then bombs, so a mine sweeper runs into a bomb.
+    for bi in find(&layout, BOMB) {
+        let Some(n) = guards.pop() else { break };
+        if let Some(t) = layout.iter().position(|&(m, _)| m == n) {
+            swap_ok(b, &mut layout, bi, t);
+        }
+    }
+    // Big pieces out of the headquarters and off the front row.
+    for code in [CIC, ARM, DIV, BRG] {
+        for i in find(&layout, code) {
+            let node = layout[i].0;
+            let r = b.local_row(node);
+            if r != 1 && b.nk[node as usize] != NodeKind::Hq {
+                continue;
+            }
+            let back: Vec<usize> = layout
+                .iter()
+                .enumerate()
+                .filter(|(_, &(n, c))| {
+                    c != FLAG && c != MINE && c != BOMB && (2..=4).contains(&b.local_row(n))
+                })
+                .map(|(j, _)| j)
+                .collect();
+            if let Some(&t) = rng.pick(&back) {
+                swap_ok(b, &mut layout, i, t);
+            }
+        }
+    }
+    layout
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,6 +321,30 @@ mod tests {
                     let h = heuristic_layout(&b, p, &mut rng, 0);
                     assert!(validate(&b, p, &h).is_ok());
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn defensive_layouts_are_valid_and_guard_the_flag() {
+        for kind in [MapKind::Four, MapKind::Two] {
+            let b = Board::new(kind);
+            let mut rng = Rng::new(9);
+            for p in [0u8, 1, 2, 3] {
+                if !b.camp_exists[p as usize] {
+                    continue;
+                }
+                let l = defensive_layout(&b, p, &mut rng);
+                assert!(validate(&b, p, &l).is_ok(), "{}", validate(&b, p, &l).unwrap_err());
+                let flag = l.iter().find(|&&(_, c)| c == FLAG).unwrap().0;
+                let guards = b.road[flag as usize]
+                    .iter()
+                    .filter(|&&n| {
+                        l.iter()
+                            .any(|&(m, c)| m == n && (c == MINE || c == BOMB))
+                    })
+                    .count();
+                assert!(guards >= 2, "flag has {} guards", guards);
             }
         }
     }

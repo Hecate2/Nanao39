@@ -3,10 +3,20 @@ use junqi_core::*;
 use crate::eval::{eval, quick_value, Weights};
 
 pub const WIN: f32 = 1.0e6;
+/// Extra plies of captures searched at the leaves.
+pub const QUIESCE_DEPTH: u32 = 4;
 
 /// Depth limited alpha-beta search. Values are from the point of view of
 /// `team`; both players of a team share one value.
-pub fn search(g: &mut Game, depth: u32, alpha0: f32, beta0: f32, team: u8, w: &Weights) -> f32 {
+pub fn search(
+    g: &mut Game,
+    depth: u32,
+    alpha0: f32,
+    beta0: f32,
+    team: u8,
+    w: &Weights,
+    quiet: bool,
+) -> f32 {
     match g.status {
         Status::Finished { winner } => {
             return if winner == team {
@@ -19,11 +29,14 @@ pub fn search(g: &mut Game, depth: u32, alpha0: f32, beta0: f32, team: u8, w: &W
         Status::Playing => {}
     }
     if depth == 0 {
-        return eval(g, team, w);
+        return if quiet {
+            quiesce(g, QUIESCE_DEPTH, alpha0, beta0, team, w)
+        } else {
+            eval(g, team, w)
+        };
     }
     if g.teams[g.turn as usize] != team {
-        let v = search(g, depth, -beta0, -alpha0, 1 - team, w);
-        return -v;
+        return -search(g, depth, -beta0, -alpha0, 1 - team, w, quiet);
     }
     let mut moves = g.legal_moves();
     if moves.is_empty() {
@@ -32,10 +45,21 @@ pub fn search(g: &mut Game, depth: u32, alpha0: f32, beta0: f32, team: u8, w: &W
     order(g, &mut moves);
     let mut alpha = alpha0;
     let mut best = -WIN * 2.0;
+    let mut first = true;
     for mv in moves {
         let mut c = g.clone_light();
         c.apply(mv);
-        let v = search(&mut c, depth - 1, alpha, beta0, team, w);
+        // Principal variation search: later moves only get a null window and
+        // are re-searched when they beat the best value so far.
+        let mut v = if first {
+            search(&mut c, depth - 1, alpha, beta0, team, w, quiet)
+        } else {
+            search(&mut c, depth - 1, alpha, alpha + 1.0, team, w, quiet)
+        };
+        if !first && v > alpha && v < beta0 {
+            v = search(&mut c, depth - 1, alpha, beta0, team, w, quiet);
+        }
+        first = false;
         if v > best {
             best = v;
         }
@@ -49,7 +73,57 @@ pub fn search(g: &mut Game, depth: u32, alpha0: f32, beta0: f32, team: u8, w: &W
     best
 }
 
-/// Try captures first, then moves toward the enemy.
+/// Search only captures until the position is quiet. This removes most of the
+/// horizon effect: a capture that is left hanging at the depth limit still
+/// gets punished.
+pub fn quiesce(g: &mut Game, q: u32, alpha0: f32, beta0: f32, team: u8, w: &Weights) -> f32 {
+    match g.status {
+        Status::Finished { winner } => {
+            return if winner == team {
+                WIN - g.ply as f32
+            } else {
+                -WIN + g.ply as f32
+            };
+        }
+        Status::Draw => return 0.0,
+        Status::Playing => {}
+    }
+    let stand = eval(g, team, w);
+    if q == 0 {
+        return stand;
+    }
+    if g.teams[g.turn as usize] != team {
+        return -quiesce(g, q, -beta0, -alpha0, 1 - team, w);
+    }
+    let mut alpha = if stand > alpha0 { stand } else { alpha0 };
+    if alpha >= beta0 {
+        return stand;
+    }
+    let mut moves = g.legal_moves();
+    moves.retain(|&m| g.code[m.to as usize] != EMPTY);
+    if moves.is_empty() {
+        return stand;
+    }
+    order(g, &mut moves);
+    let mut best = stand;
+    for mv in moves {
+        let mut c = g.clone_light();
+        c.apply(mv);
+        let v = -quiesce(&mut c, q - 1, -beta0, -alpha, 1 - team, w);
+        if v > best {
+            best = v;
+        }
+        if best > alpha {
+            alpha = best;
+        }
+        if alpha >= beta0 {
+            break;
+        }
+    }
+    best
+}
+
+/// Captures first, biggest victim first, then moves toward the enemy.
 pub fn order(g: &Game, moves: &mut Vec<Mv>) {
     let mut keyed: Vec<(f32, Mv)> = moves
         .iter()

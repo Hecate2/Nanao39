@@ -16,6 +16,13 @@ pub struct Weights {
     pub center: f32,
     /// Bonus for each mine that guards the own flag.
     pub hq_guard: f32,
+    /// Penalty (a fraction of the piece value) for standing where an enemy
+    /// can reach it in one step and no friendly piece can answer.
+    pub hanging: f32,
+    /// Penalty when an enemy stands next to a flag.
+    pub flag_danger: f32,
+    /// Extra value for every enemy mine still on the board.
+    pub eng: f32,
 }
 
 impl Default for Weights {
@@ -29,27 +36,38 @@ impl Default for Weights {
             camp: 8.0,
             center: 12.0,
             hq_guard: 20.0,
+            hanging: 0.0,
+            flag_danger: 0.0,
+            eng: 0.0,
         }
     }
 }
 
 impl Weights {
-    /// Weights kept after a short hill-climbing run (see docs/AI.md).
-    pub fn tuned() -> Self {
+    /// Softer versions of the risk terms. The hard values made the bot passive
+    /// in a paired match, so the default sits near zero.
+    pub fn mild() -> Self {
         Weights {
-            mat: [
-                0.0, 4000.0, 70.0, 103.6, 30.0, 48.6, 48.2, 75.0, 82.2, 132.2, 182.2, 230.9, 263.8,
-            ],
-            advance: 3.24,
-            rail: 4.15,
-            camp: 8.65,
-            center: 12.0,
-            hq_guard: 17.9,
+            hanging: 0.15,
+            flag_danger: 25.0,
+            eng: 3.0,
+            ..Weights::default()
+        }
+    }
+
+    /// The same material and position values without the newer terms. Used to
+    /// measure what the added terms are worth.
+    pub fn flat() -> Self {
+        Weights {
+            hanging: 0.0,
+            flag_danger: 0.0,
+            eng: 0.0,
+            ..Weights::default()
         }
     }
 
     /// Named knobs that hill climbing is allowed to change.
-    pub const KNOBS: usize = 14;
+    pub const KNOBS: usize = 17;
 
     pub fn knob(&self, i: usize) -> f32 {
         match i {
@@ -66,7 +84,10 @@ impl Weights {
             10 => self.advance,
             11 => self.rail,
             12 => self.camp,
-            _ => self.hq_guard,
+            13 => self.hq_guard,
+            14 => self.hanging,
+            15 => self.flag_danger,
+            _ => self.eng,
         }
     }
 
@@ -86,7 +107,10 @@ impl Weights {
             10 => self.advance = v,
             11 => self.rail = v,
             12 => self.camp = v,
-            _ => self.hq_guard = v,
+            13 => self.hq_guard = v,
+            14 => self.hanging = v,
+            15 => self.flag_danger = v,
+            _ => self.eng = v,
         }
     }
 }
@@ -102,43 +126,110 @@ pub fn quick_value(code: u8) -> f32 {
     }
 }
 
-/// How far a piece has pushed forward: 0 at its own back line, about 6 at
-/// its front line, more when it stands in the opposing half.
+/// How far a piece has pushed forward: 0 at its own back line, 5 at its own
+/// front line, up to about 12 on the far back line of the enemy.
 pub fn progress(g: &Game, owner: u8, node: usize) -> f32 {
     if g.b.nk[node] == NodeKind::Camp {
         return 0.0;
     }
     let h = g.b.home[node];
     if h < 0 {
-        return 5.5;
+        return 6.0;
     }
     let row = g.b.local_row(node as u32) as f32;
-    if h as u8 == owner {
+    let h = h as u8;
+    if h == owner {
         6.0 - row
     } else if g.teams[h as usize] == g.teams[owner as usize] {
         2.0
     } else {
-        6.0 + (6.0 - row) * 0.15
+        5.0 + row
     }
+}
+
+/// Which owners have a piece one step away, by road or along a clear railway.
+fn neighbours(g: &Game) -> [u8; MAX_NODES] {
+    let mut near = [0u8; MAX_NODES];
+    for line in &g.b.lines {
+        let mut prev = usize::MAX;
+        for &id in line {
+            let i = id as usize;
+            if g.code[i] == EMPTY {
+                continue;
+            }
+            if prev != usize::MAX {
+                near[i] |= 1 << g.owner[prev];
+                near[prev] |= 1 << g.owner[i];
+            }
+            prev = i;
+        }
+    }
+    for i in 0..g.b.n {
+        if g.code[i] == EMPTY {
+            continue;
+        }
+        for &nb in &g.b.road[i] {
+            let j = nb as usize;
+            if g.code[j] != EMPTY {
+                near[i] |= 1 << g.owner[j];
+            }
+        }
+    }
+    near
 }
 
 /// Score of a position for one team (zero sum between the two teams).
 pub fn eval(g: &Game, team: u8, w: &Weights) -> f32 {
+    let near = if w.hanging > 0.0 || w.flag_danger > 0.0 {
+        Some(neighbours(g))
+    } else {
+        None
+    };
+    let mut enemy_mines = [0.0f32; 2];
+    if w.eng > 0.0 {
+        for i in 0..g.b.n {
+            if g.code[i] == MINE && g.owner[i] != NOBODY {
+                enemy_mines[g.teams[g.owner[i] as usize] as usize] += 1.0;
+            }
+        }
+    }
     let mut s = 0.0;
     for i in 0..g.b.n {
         let c = g.code[i];
         if c == EMPTY {
             continue;
         }
-        let own = g.teams[g.owner[i] as usize] == team;
+        let p = g.owner[i];
+        let mine_team = g.teams[p as usize];
+        let own = mine_team == team;
         let mut v = w.mat[c as usize];
         if c != MINE && c != FLAG {
-            v += w.advance * progress(g, g.owner[i], i);
+            v += w.advance * progress(g, p, i);
             if g.b.on_rail(i as u32) {
                 v += w.rail;
             }
             if g.b.nk[i as usize] == NodeKind::Camp {
                 v += w.camp;
+            }
+            if c == ENG && w.eng > 0.0 {
+                v += w.eng * enemy_mines[1 - mine_team as usize];
+            }
+            if let Some(near) = &near {
+                let mut friend = false;
+                let mut enemy = false;
+                for o in 0..4u8 {
+                    if near[i] & (1 << o) != 0 {
+                        if g.teams[o as usize] == mine_team {
+                            friend = true;
+                        } else {
+                            enemy = true;
+                        }
+                    }
+                }
+                if enemy {
+                    let risk = if friend { 0.25 } else { 0.8 };
+                    v -= w.hanging * w.mat[c as usize] * risk;
+                }
             }
         }
         if g.b.home[i as usize] < 0 {
@@ -150,8 +241,6 @@ pub fn eval(g: &Game, team: u8, w: &Weights) -> f32 {
             s -= v;
         }
     }
-    // Mines that stand next to a flag are worth more, for both sides, so the
-    // score stays zero sum.
     if w.hq_guard != 0.0 {
         for p in 0..4u8 {
             if !g.seats[p as usize] || !g.alive[p as usize] {
@@ -167,6 +256,30 @@ pub fn eval(g: &Game, team: u8, w: &Weights) -> f32 {
                         }
                     }
                     s += sign * w.hq_guard * guard;
+                }
+            }
+        }
+    }
+    if w.flag_danger > 0.0 {
+        if let Some(near) = &near {
+            for p in 0..4u8 {
+                if !g.seats[p as usize] || !g.alive[p as usize] {
+                    continue;
+                }
+                let sign = if g.teams[p as usize] == team { 1.0 } else { -1.0 };
+                for i in 0..g.b.n {
+                    if g.owner[i] != p || g.code[i] != FLAG {
+                        continue;
+                    }
+                    let mut threat = false;
+                    for o in 0..4u8 {
+                        if near[i] & (1 << o) != 0 && g.teams[o as usize] != g.teams[p as usize] {
+                            threat = true;
+                        }
+                    }
+                    if threat {
+                        s -= sign * w.flag_danger;
+                    }
                 }
             }
         }
@@ -197,5 +310,20 @@ mod tests {
         let b2 = eval(&g, 1, &w);
         assert!((a + b2).abs() < 1.0, "{} {}", a, b2);
         assert!(a.abs() < 500.0, "roughly balanced start: {}", a);
+    }
+
+    #[test]
+    fn hanging_pieces_cost_more() {
+        let b = Arc::new(Board::new(MapKind::Two));
+        let mut g = Game::with_seats(b.clone(), Visibility::All, [true, false, true, false]);
+        let w = Weights::default();
+        // Our 军长 stands alone in the open, an enemy 排长 can reach it.
+        let spot = g.b.node(2, 3, 3);
+        g.force_place(0, spot, ARM);
+        let before = eval(&g, 0, &w) - eval(&g, 1, &w);
+        let enemy = g.b.road[spot as usize][0];
+        g.force_place(2, enemy, PLT);
+        let after = eval(&g, 0, &w) - eval(&g, 1, &w);
+        assert!(after < before, "exposed big piece is worth less: {} vs {}", after, before);
     }
 }

@@ -160,9 +160,11 @@ impl Room {
         let w = Weights::default();
         match self.seats[seat].profile.as_str() {
             "easy" => Box::new(GreedyBot::new(seed, w)),
-            "hard" => Box::new(PimcBot::new(seed, w, 2, 8)),
+            // Four samples beat eight in a paired match; more depth did not
+            // help either, so the levels differ mostly in search depth.
+            "hard" => Box::new(PimcBot::new(seed, w, 2, 4)),
             "master" => Box::new(PimcBot::new(seed, w, 3, 4)),
-            _ => Box::new(PimcBot::new(seed, w, 2, 2)),
+            _ => Box::new(PimcBot::new(seed, w, 2, 4)),
         }
     }
 
@@ -289,7 +291,7 @@ impl Room {
             return Err("game is over".into());
         }
         let t0 = std::time::Instant::now();
-        let mut bot = PimcBot::new(now_ms() | 1, Weights::default(), 3, 6);
+        let mut bot = PimcBot::new(now_ms() | 1, Weights::default(), 2, 4);
         let mv = bot.choose(g, seat).ok_or("no move")?;
         Ok((mv, 0.0, t0.elapsed().as_millis() as u64))
     }
