@@ -135,6 +135,8 @@ pub struct PimcBot {
     pub bounds: bool,
     /// Remove pieces known to have died from the enemy sampling pool.
     pub deaths: bool,
+    /// Infer hidden engineers from railway turns in the move log.
+    pub turns: bool,
     /// How many opening layouts to sample before keeping the best.
     pub layout_tries: u32,
     pub rng: Rng,
@@ -152,6 +154,7 @@ impl PimcBot {
             defensive_layout: false,
             bounds: true,
             deaths: true,
+            turns: true,
             layout_tries: 5,
             rng: Rng::new(seed),
         }
@@ -176,11 +179,13 @@ impl Bot for PimcBot {
         let mut ranks = vec![0.0f32; n];
         let mut order: Vec<usize> = (0..n).collect();
         for _ in 0..samples {
-            let det = if self.deaths && g.nplayers() == 2 {
-                g.determinize_deaths(seat, &mut self.rng)
-            } else {
-                g.determinize_with(seat, &mut self.rng, self.bounds)
-            };
+            let det = g.determinize_full(
+                seat,
+                &mut self.rng,
+                self.bounds,
+                self.deaths && g.nplayers() == 2,
+                self.turns,
+            );
             let mut scores = vec![0.0f32; n];
             for (i, &mv) in moves.iter().enumerate() {
                 let mut c = det.clone_light();

@@ -365,6 +365,29 @@ impl Board {
     pub fn on_rail(&self, id: u32) -> bool {
         !self.rail[id as usize].is_empty()
     }
+
+    /// True when `from -> to` is a railway move that no non-engineer can make:
+    /// both ends are on the railway, they are not road neighbours, and they
+    /// share no straight (or curved) railway line. Only an engineer may turn
+    /// between lines. Used to infer the identity of a hidden piece from how
+    /// it moved — the same read human experts make.
+    pub fn is_engineer_only_move(&self, from: u32, to: u32) -> bool {
+        let (fi, ti) = (from as usize, to as usize);
+        if self.rail[fi].is_empty() || self.rail[ti].is_empty() {
+            return false;
+        }
+        if self.road[fi].contains(&to) {
+            return false; // a plain road step, anybody can do it
+        }
+        for (li, _) in &self.lines_of[fi] {
+            for (lj, _) in &self.lines_of[ti] {
+                if li == lj {
+                    return false; // one straight/curved line
+                }
+            }
+        }
+        true
+    }
 }
 
 #[cfg(test)]
@@ -442,6 +465,24 @@ mod tests {
         let west_corner = b.node(3, 1, 1); // x 5, y 6
         assert!(b.rail[north_corner as usize].contains(&west_corner));
         assert_eq!(b.lines_of[north_corner as usize].len(), 3);
+    }
+
+    #[test]
+    fn engineer_only_turn_detection() {
+        let b = Board::new(MapKind::Four);
+        let corner = b.node(0, 1, 1);
+        // Along the front row, along the side line, and through the centre
+        // are all straight/curved lines: no turn.
+        assert!(!b.is_engineer_only_move(corner, b.node(0, 1, 3)));
+        assert!(!b.is_engineer_only_move(corner, b.node(0, 5, 1)));
+        assert!(!b.is_engineer_only_move(corner, b.node(2, 1, 1)));
+        assert!(!b.is_engineer_only_move(corner, b.node(3, 5, 1)));
+        // The front middle and the centre's top-left star (120) are on
+        // different railway lines: only an engineer can turn between them.
+        let front_mid = b.node(0, 1, 3);
+        assert!(b.is_engineer_only_move(front_mid, 120));
+        // A road step is never engineer-only.
+        assert!(!b.is_engineer_only_move(b.node(0, 2, 2), b.node(0, 2, 3)));
     }
 
     #[test]

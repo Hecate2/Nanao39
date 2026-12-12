@@ -623,6 +623,33 @@ impl Game {
         lo[node as usize]
     }
 
+    /// Enemy pieces that are provably engineers because they once made a
+    /// railway turn (which only an engineer can). Like rank bounds, the flag
+    /// follows the piece across later moves and is dropped when it dies.
+    fn engineer_flags(&self, viewer: u8, bounds: bool) -> [bool; MAX_NODES] {
+        let mut eng = [false; MAX_NODES];
+        if !bounds || self.nplayers() != 2 {
+            return eng;
+        }
+        let my_team = self.teams[viewer as usize];
+        for h in &self.history {
+            let from = h.from as usize;
+            let to = h.to as usize;
+            let carried = eng[from];
+            eng[from] = false;
+            eng[to] = false;
+            if self.teams[h.player as usize] == my_team {
+                continue; // our own piece, we know it already
+            }
+            let is_eng = carried || self.b.is_engineer_only_move(h.from, h.to);
+            match h.fight {
+                Fight::Moved | Fight::AttackerWins => eng[to] = is_eng,
+                _ => {} // the attacker died in both-die / defender-wins
+            }
+        }
+        eng
+    }
+
     /// Possible codes of each enemy piece that died in a fight, from
     /// `viewer`'s information only. We use our own piece codes (which we know)
     /// plus the public result — never the hidden code of an enemy piece.
@@ -714,8 +741,21 @@ impl Game {
     }
 
     fn determinize_opt(&self, viewer: u8, rng: &mut Rng, bounds: bool, deaths: bool) -> Game {
+        self.determinize_full(viewer, rng, bounds, deaths, true)
+    }
+
+    /// Full control over each belief source, for A/B ablations.
+    pub fn determinize_full(
+        &self,
+        viewer: u8,
+        rng: &mut Rng,
+        bounds: bool,
+        deaths: bool,
+        turns: bool,
+    ) -> Game {
         let mut g = self.clone_light();
         let (lo, no_mine, no_bomb) = self.beliefs(viewer, bounds);
+        let eng_flag = self.engineer_flags(viewer, bounds && turns);
         // A piece that arrived at a point by moving cannot be a mine or the
         // flag: both never move. This uses the move log as a free belief
         // update and makes the sampled positions much more realistic.
@@ -780,6 +820,22 @@ impl Game {
             if unknown.is_empty() {
                 continue;
             }
+            // A piece seen making a railway turn is certainly an engineer.
+            // Lock it in before other codes can consume the engineer quota.
+            if bounds {
+                let forced: Vec<usize> = unknown
+                    .iter()
+                    .copied()
+                    .filter(|&i| eng_flag[i] && p != viewer)
+                    .collect();
+                for idx in forced {
+                    if avail[ENG as usize] > 0 {
+                        g.code[idx] = ENG;
+                        avail[ENG as usize] -= 1;
+                        unknown.retain(|&x| x != idx);
+                    }
+                }
+            }
             // Flag must sit in an own headquarters.
             if avail[FLAG as usize] > 0 {
                 let hqs: Vec<usize> = unknown
@@ -823,6 +879,7 @@ impl Game {
                         && !(only_mobile && (c == MINE as usize || c == FLAG as usize))
                         && (rank(c as u8) == 0 || rank(c as u8) >= lo[idx])
                         && !(no_bomb[idx] && c == BOMB as usize)
+                        && !(eng_flag[idx] && c != ENG as usize)
                 };
                 let total: u32 = (1..NUM_CODES).filter(|&c| usable(c)).map(|c| avail[c] as u32).sum();
                 if total == 0 {
@@ -1260,6 +1317,31 @@ mod tests {
             let d = g.determinize_deaths(0, &mut rng);
             let n = (0..d.b.n).filter(|&i| d.owner[i] == 2 && d.code[i] == ENG).count();
             assert!(n <= 2, "death-aware pool gave {} 工兵", n);
+        }
+    }
+
+    #[test]
+    fn railway_turn_pins_enemy_to_engineer() {
+        // North (seat 0) is the mover, south (seat 2) watches. A north engineer
+        // can turn from the front middle into star 120; no other piece can.
+        let mut g = game_with(MapKind::Four, Visibility::Dark, [true, false, true, false]);
+        let from = g.b.node(0, 1, 3);
+        let to = 120u32;
+        g.force_place(0, from, ENG);
+        g.turn = 0;
+        let mv = g
+            .moves_for(0)
+            .into_iter()
+            .find(|m| m.from == from && m.to == to)
+            .expect("engineer can turn into the centre");
+        assert!(g.b.is_engineer_only_move(from, to));
+        g.apply(mv);
+        // The south seat must infer this piece is an engineer from the move
+        // alone, without ever seeing its face.
+        let mut rng = Rng::new(3);
+        for _ in 0..60 {
+            let d = g.determinize_deaths(2, &mut rng);
+            assert_eq!(d.code[to as usize], ENG, "turn-maker is pinned to 工兵");
         }
     }
 

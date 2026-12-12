@@ -136,6 +136,11 @@ fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
             b.layout_tries = 20;
             Box::new(b)
         }
+        "pimc2nt" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.turns = false;
+            Box::new(b)
+        }
         "pimc2nb" => {
             let mut b = PimcBot::new(seed, w, 2, 4);
             b.bounds = false;
