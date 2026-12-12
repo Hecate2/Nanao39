@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>四国军棋 · AI 对局与建议</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <div class="brand">四国军棋 <span class="dim">AI 对局 / 建议</span></div>
+  <div class="head-actions">
+    <span id="roomInfo" class="dim"></span>
+    <button id="btnNames" class="ghost">棋子名称</button>
+    <button id="btnLobby" class="ghost">对局大厅</button>
+  </div>
+</header>
+
+<main>
+  <section class="board-wrap">
+    <svg id="board" xmlns="http://www.w3.org/2000/svg"></svg>
+    <div id="hint" class="hint"></div>
+  </section>
+
+  <aside>
+    <div class="card">
+      <h3 id="phaseTitle">未开始</h3>
+      <div id="status" class="status"></div>
+      <div id="actions" class="actions"></div>
+    </div>
+    <div class="card">
+      <h3>对局记录</h3>
+      <ol id="log" class="log"></ol>
+    </div>
+    <div class="card">
+      <h3>AI 建议</h3>
+      <div id="advice" class="advice dim">点上方按钮让 AI 为当前行棋方想一步。</div>
+      <div class="row">
+        <button id="btnAdvice">请 AI 出招</button>
+        <label class="chk"><input type="checkbox" id="hotseat" checked> 可代打全桌</label>
+      </div>
+    </div>
+  </aside>
+</main>
+
+<div id="lobby" class="modal hidden">
+  <div class="modal-body">
+    <h2>新建对局</h2>
+    <div class="form">
+      <label>地图</label>
+      <select id="fMap">
+        <option value="four">四国棋盘（129 点）</option>
+        <option value="two">两国棋盘（经典 60 点）</option>
+      </select>
+      <label>明暗</label>
+      <select id="fVis">
+        <option value="dark">暗棋</option>
+        <option value="ally">双明（对家可见）</option>
+        <option value="all">全明</option>
+      </select>
+      <label>模式</label>
+      <select id="fMode">
+        <option value="ai4">四国：我（北）＋ 3 台电脑</option>
+        <option value="ai1v1">四国地图 1v1：我（北）对电脑（南）</option>
+        <option value="hot2">两国地图 1v1：我（北）对电脑（南）</option>
+        <option value="show">观战：4 台电脑自动对局</option>
+        <option value="online">联机房间（空位等人加入）</option>
+      </select>
+      <label>电脑强度</label>
+      <select id="fBot">
+        <option value="normal">普通</option>
+        <option value="easy">简单</option>
+        <option value="hard">较强</option>
+        <option value="master">最强（慢）</option>
+      </select>
+    </div>
+    <div class="row">
+      <button id="btnCreate" class="primary">创建并开局</button>
+      <button id="btnCloseLobby" class="ghost">关闭</button>
+    </div>
+    <hr>
+    <h2>加入房间</h2>
+    <div class="form">
+      <label>房间号</label><input id="jRoom" placeholder="例如 a1b2">
+      <label>房主密码</label><input id="jKey" placeholder="创建时显示的 key">
+      <label>座位</label>
+      <select id="jSeat">
+        <option value="0">北</option><option value="1">东</option>
+        <option value="2">南</option><option value="3">西</option>
+      </select>
+    </div>
+    <div class="row"><button id="btnJoin" class="primary">加入</button></div>
+    <div id="lobbyMsg" class="msg"></div>
+  </div>
+</div>
+
+<div id="names" class="modal hidden">
+  <div class="modal-body">
+    <h2>棋子名称</h2>
+    <p class="dim">显示在棋盘上的文字，可自定义。设置保存在本机浏览器。</p>
+    <div class="row">
+      <button data-preset="full" class="ghost">司令·军长</button>
+      <button data-preset="short" class="ghost">司·军</button>
+      <button data-preset="num" class="ghost">40·39</button>
+    </div>
+    <div id="nameGrid" class="name-grid"></div>
+    <div class="row">
+      <button id="btnSaveNames" class="primary">保存</button>
+      <button id="btnCloseNames" class="ghost">取消</button>
+    </div>
+  </div>
+</div>
+
+<script src="/app.js"></script>
+</body>
+</html>

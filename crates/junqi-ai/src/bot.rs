@@ -5,7 +5,7 @@ use junqi_core::*;
 use crate::eval::{eval, Weights};
 use crate::search::search;
 
-pub trait Bot {
+pub trait Bot: Send {
     fn name(&self) -> String;
 
     /// Choose a move for `seat`. The game may hold hidden pieces; a bot must
