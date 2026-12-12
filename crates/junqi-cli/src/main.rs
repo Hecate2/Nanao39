@@ -95,6 +95,22 @@ fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
             b.deaths = true;
             Box::new(b)
         }
+        "pimc2vote" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.decide = Decide::Vote;
+            Box::new(b)
+        }
+        "pimc2rank" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.decide = Decide::Rank;
+            Box::new(b)
+        }
+        "pimc2votedp" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.decide = Decide::Vote;
+            b.deaths = true;
+            Box::new(b)
+        }
         "pimc2nb" => {
             let mut b = PimcBot::new(seed, w, 2, 4);
             b.bounds = false;

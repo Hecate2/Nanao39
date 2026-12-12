@@ -109,10 +109,22 @@ impl Bot for GreedyBot {
 
 /// Perfect-information Monte-Carlo: sample a full position consistent with
 /// what this seat sees, search every root move, average the scores.
+/// How to combine per-sample scores into one decision.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Decide {
+    /// Average the scores (standard PIMC).
+    Mean,
+    /// Pick the move that is best in the most samples ("plurality").
+    Vote,
+    /// Pick the move with the best average within-sample rank.
+    Rank,
+}
+
 pub struct PimcBot {
     pub w: Weights,
     pub depth: u32,
     pub samples: u32,
+    pub decide: Decide,
     /// Search captures beyond the depth limit (see `search::quiesce`).
     pub quiet: bool,
     /// Use the plain heuristic layout instead of picking from candidates.
@@ -132,11 +144,12 @@ impl PimcBot {
             w,
             depth,
             samples,
+            decide: Decide::Mean,
             quiet: true,
             fixed_layout: false,
             defensive_layout: false,
             bounds: true,
-            deaths: false,
+            deaths: true,
             rng: Rng::new(seed),
         }
     }
@@ -153,24 +166,25 @@ impl Bot for PimcBot {
             return None;
         }
         let team = g.teams[seat as usize];
-        let mut total = vec![0.0f32; moves.len()];
+        let n = moves.len();
         let samples = self.samples.max(1);
+        let mut total = vec![0.0f32; n];
+        let mut votes = vec![0u32; n];
+        let mut ranks = vec![0.0f32; n];
+        let mut order: Vec<usize> = (0..n).collect();
         for _ in 0..samples {
             let det = if self.deaths && g.nplayers() == 2 {
                 g.determinize_deaths(seat, &mut self.rng)
             } else {
                 g.determinize_with(seat, &mut self.rng, self.bounds)
             };
+            let mut scores = vec![0.0f32; n];
             for (i, &mv) in moves.iter().enumerate() {
                 let mut c = det.clone_light();
                 c.turn = seat;
                 c.apply(mv);
-                // Root PVS: the first move gets a full window and later moves
-                // a null window, then a re-search when they beat the best one,
-                // so every score stays exact enough to average over samples.
-                // A tight root window returns bounds, not values, and averaging
-                // bounds over samples misranks the moves. So each root move gets
-                // a full window; PVS stays inside the tree.
+                // Every root move gets a full window: averaging *bounds* over
+                // samples misranks moves. PVS stays inside the tree.
                 let v = if self.depth <= 1 {
                     eval(&c, team, &self.w)
                 } else {
@@ -184,14 +198,33 @@ impl Bot for PimcBot {
                         self.quiet,
                     )
                 };
-                total[i] += v - shuffle_penalty(g, seat, mv);
+                let v = v - shuffle_penalty(g, seat, mv);
+                scores[i] = v;
+                total[i] += v;
+            }
+            match self.decide {
+                Decide::Vote | Decide::Rank => {
+                    order.sort_by(|&a, &b| {
+                        scores[b].partial_cmp(&scores[a]).unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    votes[order[0]] += 1;
+                    for (r, &i) in order.iter().enumerate() {
+                        ranks[i] += (n - r) as f32;
+                    }
+                }
+                Decide::Mean => {}
             }
         }
+        let key = |i: usize| match self.decide {
+            Decide::Mean => total[i],
+            Decide::Vote => votes[i] as f32,
+            Decide::Rank => ranks[i],
+        };
         let mut bi = 0;
         let mut bv = f32::NEG_INFINITY;
-        for (i, &v) in total.iter().enumerate() {
-            if v > bv + 0.001 {
-                bv = v;
+        for i in 0..n {
+            if key(i) > bv + 0.001 {
+                bv = key(i);
                 bi = i;
             }
         }
