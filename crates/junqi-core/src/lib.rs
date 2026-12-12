@@ -9,8 +9,8 @@ pub use bits::Bits;
 pub use board::{Board, MapKind, NodeKind, MAX_NODES};
 pub use game::{Game, Hist, Mv, Status, Visibility, NOBODY};
 pub use piece::{
-    code_count, fight, is_mobile, rank, Fight, BOMB, BRG, CIC, COY, DIV, EMPTY, ENG, FLAG, FULL_SET,
-    MINE, NAMES, NUM_CODES, PLT, REG, SHORT,
+    code_count, fight, is_mobile, rank, Fight, ARM, BAT, BOMB, BRG, CIC, COY, DIV, EMPTY, ENG,
+    FLAG, FULL_SET, MINE, NAMES, NUM_CODES, PLT, REG, SHORT,
 };
 pub use rng::Rng;
 pub use setup::{heuristic_layout, random_layout, validate};

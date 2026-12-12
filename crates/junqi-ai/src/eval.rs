@@ -1,0 +1,169 @@
+use junqi_core::*;
+
+/// Static values and positional weights. Hill climbing (see `train.rs`)
+/// tunes these from self play.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Weights {
+    /// Value of one piece code.
+    pub mat: [f32; NUM_CODES],
+    /// Bonus for a piece standing closer to the enemy back line.
+    pub advance: f32,
+    /// Bonus for standing on a railway point.
+    pub rail: f32,
+    /// Bonus for standing in a camp.
+    pub camp: f32,
+    /// Bonus for standing in the shared centre (four-country map).
+    pub center: f32,
+    /// Bonus for each mine that guards the own flag.
+    pub hq_guard: f32,
+}
+
+impl Default for Weights {
+    fn default() -> Self {
+        Weights {
+            mat: [
+                0.0, 4000.0, 70.0, 110.0, 30.0, 40.0, 55.0, 75.0, 95.0, 120.0, 150.0, 200.0, 280.0,
+            ],
+            advance: 3.0,
+            rail: 4.0,
+            camp: 8.0,
+            center: 12.0,
+            hq_guard: 20.0,
+        }
+    }
+}
+
+impl Weights {
+    /// Named knobs that hill climbing is allowed to change.
+    pub const KNOBS: usize = 14;
+
+    pub fn knob(&self, i: usize) -> f32 {
+        match i {
+            0 => self.mat[BOMB as usize],
+            1 => self.mat[ENG as usize],
+            2 => self.mat[PLT as usize],
+            3 => self.mat[COY as usize],
+            4 => self.mat[BAT as usize],
+            5 => self.mat[REG as usize],
+            6 => self.mat[BRG as usize],
+            7 => self.mat[DIV as usize],
+            8 => self.mat[ARM as usize],
+            9 => self.mat[CIC as usize],
+            10 => self.advance,
+            11 => self.rail,
+            12 => self.camp,
+            _ => self.hq_guard,
+        }
+    }
+
+    pub fn set_knob(&mut self, i: usize, v: f32) {
+        let v = v.max(0.0);
+        match i {
+            0 => self.mat[BOMB as usize] = v,
+            1 => self.mat[ENG as usize] = v,
+            2 => self.mat[PLT as usize] = v,
+            3 => self.mat[COY as usize] = v,
+            4 => self.mat[BAT as usize] = v,
+            5 => self.mat[REG as usize] = v,
+            6 => self.mat[BRG as usize] = v,
+            7 => self.mat[DIV as usize] = v,
+            8 => self.mat[ARM as usize] = v,
+            9 => self.mat[CIC as usize] = v,
+            10 => self.advance = v,
+            11 => self.rail = v,
+            12 => self.camp = v,
+            _ => self.hq_guard = v,
+        }
+    }
+}
+
+/// Simple value used for move ordering.
+pub fn quick_value(code: u8) -> f32 {
+    match code {
+        EMPTY => 0.0,
+        FLAG => 4000.0,
+        MINE => 70.0,
+        BOMB => 110.0,
+        _ => 30.0 * rank(code) as f32,
+    }
+}
+
+/// Score of a position for one team (zero sum between the two teams).
+pub fn eval(g: &Game, team: u8, w: &Weights) -> f32 {
+    let mut s = 0.0;
+    for i in 0..g.b.n {
+        let c = g.code[i];
+        if c == EMPTY {
+            continue;
+        }
+        let own = g.teams[g.owner[i] as usize] == team;
+        let mut v = w.mat[c as usize];
+        if c != MINE && c != FLAG {
+            let r = g.b.local_row(i as u32) as f32;
+            v += w.advance * (6.0 - r);
+            if g.b.on_rail(i as u32) {
+                v += w.rail;
+            }
+            if g.b.nk[i as usize] == NodeKind::Camp {
+                v += w.camp;
+            }
+        }
+        if g.b.home[i as usize] < 0 {
+            v += w.center;
+        }
+        if own {
+            s += v;
+        } else {
+            s -= v;
+        }
+    }
+    // Mines that stand next to the own flag are worth more.
+    if w.hq_guard != 0.0 {
+        for p in 0..4u8 {
+            if !g.seats[p as usize] || !g.alive[p as usize] {
+                continue;
+            }
+            if g.teams[p as usize] != team {
+                continue;
+            }
+            for i in 0..g.b.n {
+                if g.owner[i] == p && g.code[i] == FLAG {
+                    let mut guard = 0.0;
+                    for &nb in &g.b.road[i] {
+                        if g.owner[nb as usize] == p && g.code[nb as usize] == MINE {
+                            guard += 1.0;
+                        }
+                    }
+                    s += w.hq_guard * guard;
+                }
+            }
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn eval_is_zero_sum_from_start() {
+        let b = Arc::new(Board::new(MapKind::Two));
+        let mut rng = Rng::new(4);
+        let l0 = random_layout(&b, 0, &mut rng);
+        let l2 = random_layout(&b, 2, &mut rng);
+        let mut g = Game::with_seats(b, Visibility::Dark, [true, false, true, false]);
+        for (n, c) in l0 {
+            g.force_place(0, n, c);
+        }
+        for (n, c) in l2 {
+            g.force_place(2, n, c);
+        }
+        let w = Weights::default();
+        let a = eval(&g, 0, &w);
+        let b2 = eval(&g, 1, &w);
+        assert!((a + b2).abs() < 1.0, "{} {}", a, b2);
+        assert!(a.abs() < 500.0, "roughly balanced start: {}", a);
+    }
+}
