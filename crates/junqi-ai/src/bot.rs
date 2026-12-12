@@ -119,6 +119,8 @@ pub struct PimcBot {
     pub fixed_layout: bool,
     /// Use the flag-defending layout generator.
     pub defensive_layout: bool,
+    /// Use fight results to bound the rank of enemy survivors.
+    pub bounds: bool,
     pub rng: Rng,
 }
 
@@ -131,6 +133,7 @@ impl PimcBot {
             quiet: true,
             fixed_layout: false,
             defensive_layout: false,
+            bounds: true,
             rng: Rng::new(seed),
         }
     }
@@ -150,7 +153,7 @@ impl Bot for PimcBot {
         let mut total = vec![0.0f32; moves.len()];
         let samples = self.samples.max(1);
         for _ in 0..samples {
-            let det = g.determinize(seat, &mut self.rng);
+            let det = g.determinize_with(seat, &mut self.rng, self.bounds);
             for (i, &mv) in moves.iter().enumerate() {
                 let mut c = det.clone_light();
                 c.turn = seat;

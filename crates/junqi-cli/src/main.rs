@@ -57,6 +57,11 @@ fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
         }
         "pimc2w" => Box::new(PimcBot::new(seed, Weights::flat(), 2, 4)),
         "pimc2m" => Box::new(PimcBot::new(seed, Weights::mild(), 2, 4)),
+        "pimc2nb" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.bounds = false;
+            Box::new(b)
+        }
         "pimc1h" => {
             let mut b = PimcBot::new(seed, w, 1, 4);
             b.fixed_layout = true;

@@ -545,7 +545,49 @@ impl Game {
 
     /// Sample a full position consistent with what `viewer` knows.
     pub fn determinize(&self, viewer: u8, rng: &mut Rng) -> Game {
+        self.determinize_with(viewer, rng, true)
+    }
+
+    /// Sample a position. With `bounds` set, the move log is also used to
+    /// narrow the rank of enemy pieces that survived a fight.
+    pub fn determinize_with(&self, viewer: u8, rng: &mut Rng, bounds: bool) -> Game {
         let mut g = self.clone_light();
+        // A survivor of a fight can be pinned down: if our 旅长 attacked and
+        // died, the piece there is stronger than a 旅长 (or a mine, which only
+        // an engineer can kill).
+        let mut lo = [0u8; MAX_NODES];
+        let mut no_mine = [false; MAX_NODES];
+        let mut no_bomb = [false; MAX_NODES];
+        if bounds {
+            let my_team = self.teams[viewer as usize];
+            for h in &self.history {
+                let node = h.to as usize;
+                if self.teams[h.player as usize] == my_team {
+                    // We attacked and our piece died: the defender is still
+                    // there and is stronger. A bomb would have taken both.
+                    if h.fight == Fight::DefenderWins {
+                        if h.att == BOMB {
+                            continue;
+                        }
+                        let ra = rank(h.att);
+                        if ra > 0 {
+                            lo[node] = lo[node].max(ra + 1);
+                        }
+                        no_bomb[node] = true;
+                        if h.att == ENG {
+                            no_mine[node] = true;
+                        }
+                    }
+                } else if h.fight == Fight::AttackerWins {
+                    // An enemy attacker survived and stands there now.
+                    let rd = rank(h.def);
+                    if rd > 0 {
+                        lo[node] = lo[node].max(rd + 1);
+                    }
+                    no_bomb[node] = true;
+                }
+            }
+        }
         // A piece that arrived at a point by moving cannot be a mine or the
         // flag: both never move. This uses the move log as a free belief
         // update and makes the sampled positions much more realistic.
@@ -598,7 +640,9 @@ impl Game {
                     .iter()
                     .copied()
                     .filter(|&i| {
-                        self.b.local_row(i as u32) >= 5 && last_arrival[i] != Some(p)
+                        self.b.local_row(i as u32) >= 5
+                            && last_arrival[i] != Some(p)
+                            && !no_mine[i]
                     })
                     .collect();
                 let idx = match rng.pick(&cand) {
@@ -613,7 +657,12 @@ impl Game {
             // Everything else at random from what is left.
             for &idx in unknown.iter() {
                 let only_mobile = last_arrival[idx] == Some(p);
-                let usable = |c: usize| avail[c] > 0 && !(only_mobile && (c == MINE as usize || c == FLAG as usize));
+                let usable = |c: usize| {
+                    avail[c] > 0
+                        && !(only_mobile && (c == MINE as usize || c == FLAG as usize))
+                        && (rank(c as u8) == 0 || rank(c as u8) >= lo[idx])
+                        && !(no_bomb[idx] && c == BOMB as usize)
+                };
                 let total: u32 = (1..NUM_CODES).filter(|&c| usable(c)).map(|c| avail[c] as u32).sum();
                 if total == 0 {
                     break;
@@ -916,6 +965,26 @@ mod tests {
         let layout = setup::random_layout(&b, 0, &mut rng);
         assert_eq!(layout.len(), 25);
         assert!(setup::validate(&b, 0, &layout).is_ok());
+    }
+
+    #[test]
+    fn determinize_bounds_enemy_rank() {
+        let mut g = game_with(MapKind::Two, Visibility::Dark, [true, false, true, false]);
+        let target = g.b.node(2, 6, 1);
+        let near = g.b.node(2, 5, 1);
+        g.force_place(2, target, CIC);
+        g.force_place(0, near, PLT);
+        g.turn = 0;
+        let mv = g.moves_for(0).into_iter().find(|m| m.to == target).unwrap();
+        let h = g.apply(mv);
+        assert_eq!(h.fight, Fight::DefenderWins);
+        let mut rng = Rng::new(5);
+        for _ in 0..40 {
+            let d = g.determinize(0, &mut rng);
+            let c = d.code[target as usize];
+            assert!(rank(c) > rank(PLT) || c == MINE, "sampled {}", c);
+            assert_ne!(c, BOMB, "a bomb would have died too");
+        }
     }
 
     #[test]
