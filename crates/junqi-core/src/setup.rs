@@ -1,0 +1,281 @@
+//! Layout (布阵) rules: validation, random layouts and a heuristic polish.
+
+use crate::board::{Board, NodeKind};
+use crate::piece::*;
+use crate::rng::Rng;
+
+/// Check one player's opening layout.
+pub fn validate(b: &Board, player: u8, layout: &[(u32, u8)]) -> Result<(), String> {
+    if !b.camp_exists[player as usize] {
+        return Err(format!("camp {} does not exist on this map", player));
+    }
+    if layout.len() != 25 {
+        return Err(format!("need 25 pieces, got {}", layout.len()));
+    }
+    let setup = &b.setup[player as usize];
+    let mut seen = vec![false; b.n];
+    let mut counts = [0u8; NUM_CODES];
+    for &(node, code) in layout {
+        if !setup.contains(&node) {
+            return Err(format!("node {} is not a setup point", node));
+        }
+        if code == EMPTY || code as usize >= NUM_CODES {
+            return Err(format!("bad piece code {}", code));
+        }
+        if seen[node as usize] {
+            return Err(format!("node {} used twice", node));
+        }
+        seen[node as usize] = true;
+        counts[code as usize] += 1;
+        if code == FLAG && b.nk[node as usize] != NodeKind::Hq {
+            return Err("the flag must be in a headquarters".into());
+        }
+        if code == MINE && b.local_row(node) < 5 {
+            return Err("mines must be in the last two rows".into());
+        }
+        if code == BOMB && b.local_row(node) == 1 {
+            return Err("bombs may not be on the front row".into());
+        }
+    }
+    for c in 1..NUM_CODES as u8 {
+        if counts[c as usize] != code_count(c) {
+            return Err(format!(
+                "wrong number of {}: {} instead of {}",
+                NAMES[c as usize], counts[c as usize], code_count(c)
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn random_layout(b: &Board, player: u8, rng: &mut Rng) -> Vec<(u32, u8)> {
+    for _ in 0..1000 {
+        if let Some(l) = try_layout(b, player, rng) {
+            return l;
+        }
+    }
+    panic!("could not build a random layout");
+}
+
+fn try_layout(b: &Board, player: u8, rng: &mut Rng) -> Option<Vec<(u32, u8)>> {
+    let mut free = b.setup[player as usize].clone();
+    let mut out: Vec<(u32, u8)> = Vec::with_capacity(25);
+    let mut used = [0u8; NUM_CODES];
+
+    // Flag in one of the two headquarters.
+    let hqs = &b.hq[player as usize];
+    let flag_node = *rng.pick(hqs)?;
+    out.push((flag_node, FLAG));
+    used[FLAG as usize] += 1;
+    free.retain(|&n| n != flag_node);
+
+    // Mines in the last two rows.
+    let mut cand: Vec<u32> = free
+        .iter()
+        .copied()
+        .filter(|&n| b.local_row(n) >= 5)
+        .collect();
+    if cand.len() < 3 {
+        return None;
+    }
+    rng.shuffle(&mut cand);
+    for _ in 0..3 {
+        let n = cand.pop()?;
+        out.push((n, MINE));
+        used[MINE as usize] += 1;
+        free.retain(|&x| x != n);
+    }
+
+    // Bombs anywhere but the front row.
+    let mut cand: Vec<u32> = free
+        .iter()
+        .copied()
+        .filter(|&n| b.local_row(n) > 1)
+        .collect();
+    if cand.len() < 2 {
+        return None;
+    }
+    rng.shuffle(&mut cand);
+    for _ in 0..2 {
+        let n = cand.pop()?;
+        out.push((n, BOMB));
+        used[BOMB as usize] += 1;
+        free.retain(|&x| x != n);
+    }
+
+    let mut rest: Vec<u8> = Vec::new();
+    for c in 1..NUM_CODES as u8 {
+        let need = code_count(c) - used[c as usize];
+        for _ in 0..need {
+            rest.push(c);
+        }
+    }
+    if rest.len() != free.len() {
+        return None;
+    }
+    rng.shuffle(&mut rest);
+    rng.shuffle(&mut free);
+    for (i, &code) in rest.iter().enumerate() {
+        out.push((free[i], code));
+    }
+    Some(out)
+}
+
+fn swap_ok(b: &Board, layout: &mut Vec<(u32, u8)>, i: usize, j: usize) -> bool {
+    let (ai, ac) = layout[i];
+    let (bj, bc) = layout[j];
+    layout[i] = (ai, bc);
+    layout[j] = (bj, ac);
+    let ok = check_one(b, ai, bc) && check_one(b, bj, ac);
+    if !ok {
+        layout[i] = (ai, ac);
+        layout[j] = (bj, bc);
+    }
+    ok
+}
+
+fn check_one(b: &Board, node: u32, code: u8) -> bool {
+    if code == FLAG {
+        return b.nk[node as usize] == NodeKind::Hq;
+    }
+    if code == MINE {
+        return b.local_row(node) >= 5;
+    }
+    if code == BOMB {
+        return b.local_row(node) != 1;
+    }
+    true
+}
+
+/// A random layout improved by a few simple heuristics:
+/// mines guard the flag, bombs wait in the middle, big pieces stay back and
+/// engineers stay spread out.
+pub fn heuristic_layout(b: &Board, player: u8, rng: &mut Rng, style: u8) -> Vec<(u32, u8)> {
+    let mut layout = random_layout(b, player, rng);
+    let find = |layout: &Vec<(u32, u8)>, code: u8| -> Vec<usize> {
+        layout
+            .iter()
+            .enumerate()
+            .filter(|(_, &(_, c))| c == code)
+            .map(|(i, _)| i)
+            .collect()
+    };
+    let flag_idx = find(&layout, FLAG)[0];
+    let flag_node = layout[flag_idx].0;
+    let (fx, fy) = (b.x[flag_node as usize] as i32, b.y[flag_node as usize] as i32);
+
+    // Mines close to the flag.
+    let want = if style == 2 { 3 } else { 2 };
+    let mines = find(&layout, MINE);
+    let mut placed = 0;
+    for mi in mines {
+        let near_rows: Vec<usize> = layout
+            .iter()
+            .enumerate()
+            .filter(|(_, &(n, c))| {
+                c != MINE
+                    && c != FLAG
+                    && b.local_row(n) >= 5
+                    && (b.x[n as usize] as i32 - fx).abs() + (b.y[n as usize] as i32 - fy).abs() <= 3
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if placed >= want {
+            break;
+        }
+        if let Some(&t) = rng.pick(&near_rows) {
+            if swap_ok(b, &mut layout, mi, t) {
+                placed += 1;
+            }
+        }
+    }
+
+    // Bombs in the middle rows, not too far forward.
+    for bi in find(&layout, BOMB) {
+        let mid: Vec<usize> = layout
+            .iter()
+            .enumerate()
+            .filter(|(_, &(n, _))| (3..=4).contains(&b.local_row(n)))
+            .map(|(i, _)| i)
+            .collect();
+        if let Some(&t) = rng.pick(&mid) {
+            swap_ok(b, &mut layout, bi, t);
+        }
+    }
+
+    // Big pieces away from the front row and out of the free headquarters.
+    for code in [CIC, ARM, DIV] {
+        for i in find(&layout, code) {
+            let node = layout[i].0;
+            let r = b.local_row(node);
+            let in_hq = b.nk[node as usize] == NodeKind::Hq;
+            if r == 1 || in_hq {
+                let back: Vec<usize> = layout
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, &(n, c))| {
+                        c != FLAG && c != MINE && (2..=4).contains(&b.local_row(n))
+                    })
+                    .map(|(j, _)| j)
+                    .collect();
+                if let Some(&t) = rng.pick(&back) {
+                    swap_ok(b, &mut layout, i, t);
+                }
+            }
+        }
+    }
+
+    // Engineers should be able to move: not stuck in the back row.
+    for ei in find(&layout, ENG) {
+        let node = layout[ei].0;
+        if b.local_row(node) == 6 {
+            let up: Vec<usize> = layout
+                .iter()
+                .enumerate()
+                .filter(|(_, &(n, c))| c != FLAG && c != MINE && (2..=4).contains(&b.local_row(n)))
+                .map(|(j, _)| j)
+                .collect();
+            if let Some(&t) = rng.pick(&up) {
+                swap_ok(b, &mut layout, ei, t);
+            }
+        }
+    }
+    layout
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::MapKind;
+
+    #[test]
+    fn random_layouts_are_valid() {
+        for kind in [MapKind::Four, MapKind::Two] {
+            let b = Board::new(kind);
+            let mut rng = Rng::new(1);
+            for p in [0u8, 1, 2, 3] {
+                if !b.camp_exists[p as usize] {
+                    continue;
+                }
+                for _ in 0..30 {
+                    let l = random_layout(&b, p, &mut rng);
+                    assert!(validate(&b, p, &l).is_ok(), "{:?}", validate(&b, p, &l));
+                    let h = heuristic_layout(&b, p, &mut rng, 0);
+                    assert!(validate(&b, p, &h).is_ok());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_bad_layouts() {
+        let b = Board::new(MapKind::Two);
+        let mut rng = Rng::new(2);
+        let mut l = random_layout(&b, 0, &mut rng);
+        // Bomb on the front row.
+        let front = b.front[0][0];
+        let bi = l.iter().position(|&(_, c)| c == BOMB).unwrap();
+        l[bi].0 = front;
+        assert!(validate(&b, 0, &l).is_err());
+    }
+}

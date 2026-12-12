@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/junqi-core",
+    "crates/junqi-ai",
+    "crates/junqi-cli",
+    "crates/junqi-server",
+]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+
+[profile.bench]
+inherits = "release"

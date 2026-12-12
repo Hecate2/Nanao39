@@ -1,0 +1,8 @@
+[package]
+name = "junqi-server"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+junqi-core = { path = "../junqi-core" }
+junqi-ai = { path = "../junqi-ai" }

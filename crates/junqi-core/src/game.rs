@@ -1,0 +1,774 @@
+//! Game state, move generation, combat resolution and hidden information.
+
+use std::sync::Arc;
+
+use crate::bits::Bits;
+use crate::board::{Board, NodeKind, MAX_NODES};
+use crate::piece::*;
+use crate::rng::Rng;
+
+pub const NOBODY: u8 = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Visibility {
+    /// 暗棋: only your own pieces are visible.
+    Dark,
+    /// 双明: your own and your ally's pieces are visible.
+    Ally,
+    /// 全明: every piece is visible.
+    All,
+}
+
+impl Visibility {
+    pub fn parse(s: &str) -> Option<Visibility> {
+        match s {
+            "dark" => Some(Visibility::Dark),
+            "ally" | "double" => Some(Visibility::Ally),
+            "all" | "open" => Some(Visibility::All),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Visibility::Dark => "dark",
+            Visibility::Ally => "ally",
+            Visibility::All => "all",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Status {
+    Playing,
+    Draw,
+    Finished { winner: u8 },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Mv {
+    pub from: u32,
+    pub to: u32,
+}
+
+impl Mv {
+    pub fn new(from: u32, to: u32) -> Mv {
+        Mv { from, to }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hist {
+    pub player: u8,
+    pub from: u32,
+    pub to: u32,
+    pub att: u8,
+    pub def: u8,
+    pub fight: Fight,
+}
+
+#[derive(Clone)]
+pub struct Game {
+    pub b: Arc<Board>,
+    pub vis: Visibility,
+    pub code: [u8; MAX_NODES],
+    pub owner: [u8; MAX_NODES],
+    /// Code known to everybody (0 = unknown).
+    pub known: [u8; MAX_NODES],
+    pub seats: [bool; 4],
+    pub teams: [u8; 4],
+    pub alive: [bool; 4],
+    pub turn: u8,
+    pub ply: u32,
+    pub quiet: u32,
+    pub status: Status,
+    pub draw_after: u32,
+    /// Reveal a flag when its 司令 dies (standard online rule).
+    pub reveal_flag: bool,
+    pub history: Vec<Hist>,
+}
+
+impl Game {
+    pub fn new(b: Arc<Board>, vis: Visibility) -> Game {
+        let four = b.camp_exists[0] && b.camp_exists[1];
+        let seats = if four {
+            [true; 4]
+        } else {
+            [true, false, true, false]
+        };
+        Game::with_seats(b, vis, seats)
+    }
+
+    pub fn with_seats(b: Arc<Board>, vis: Visibility, seats: [bool; 4]) -> Game {
+        let teams = if seats.iter().filter(|&&s| s).count() == 4 {
+            [0, 1, 0, 1]
+        } else {
+            let mut t = [1u8; 4];
+            let mut next = 0u8;
+            for p in 0..4 {
+                if seats[p] {
+                    t[p] = next;
+                    next = 1;
+                }
+            }
+            t
+        };
+        let mut alive = [false; 4];
+        for p in 0..4 {
+            alive[p] = seats[p];
+        }
+        Game {
+            b,
+            vis,
+            code: [EMPTY; MAX_NODES],
+            owner: [NOBODY; MAX_NODES],
+            known: [EMPTY; MAX_NODES],
+            seats,
+            teams,
+            alive,
+            turn: 0,
+            ply: 0,
+            quiet: 0,
+            status: Status::Playing,
+            draw_after: 300,
+            reveal_flag: true,
+            history: Vec::new(),
+        }
+    }
+
+    pub fn nplayers(&self) -> usize {
+        self.seats.iter().filter(|&&s| s).count()
+    }
+
+    pub fn seated(&self, p: u8) -> bool {
+        self.seats[p as usize]
+    }
+
+    /// Put a piece on the board without checks (setups and tests).
+    pub fn force_place(&mut self, p: u8, node: u32, code: u8) {
+        self.code[node as usize] = code;
+        self.owner[node as usize] = p;
+        self.known[node as usize] = EMPTY;
+    }
+
+    pub fn clear_square(&mut self, node: u32) {
+        self.code[node as usize] = EMPTY;
+        self.owner[node as usize] = NOBODY;
+        self.known[node as usize] = EMPTY;
+    }
+
+    /// What one viewer can see at a node (0 = hidden).
+    pub fn visible(&self, viewer: u8, node: usize) -> u8 {
+        let c = self.code[node];
+        if c == EMPTY {
+            return EMPTY;
+        }
+        let o = self.owner[node];
+        if o == viewer || self.vis == Visibility::All {
+            return c;
+        }
+        if self.vis == Visibility::Ally && self.teams[o as usize] == self.teams[viewer as usize] {
+            return c;
+        }
+        self.known[node]
+    }
+
+    pub fn clone_light(&self) -> Game {
+        Game {
+            b: self.b.clone(),
+            vis: self.vis,
+            code: self.code,
+            owner: self.owner,
+            known: self.known,
+            seats: self.seats,
+            teams: self.teams,
+            alive: self.alive,
+            turn: self.turn,
+            ply: self.ply,
+            quiet: self.quiet,
+            status: self.status,
+            draw_after: self.draw_after,
+            reveal_flag: self.reveal_flag,
+            history: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn can_land(&self, p: u8, t: usize) -> bool {
+        let c = self.code[t];
+        if c == EMPTY {
+            return true;
+        }
+        self.owner[t] != p && self.b.nk[t] != NodeKind::Camp
+    }
+
+    /// All legal moves for the player to move.
+    pub fn legal_moves(&self) -> Vec<Mv> {
+        let mut v = Vec::with_capacity(96);
+        self.gen_moves(&mut v);
+        v
+    }
+
+    pub fn gen_moves(&self, out: &mut Vec<Mv>) {
+        out.clear();
+        let p = self.turn;
+        for i in 0..self.b.n {
+            if self.owner[i] != p {
+                continue;
+            }
+            let cd = self.code[i];
+            if !is_mobile(cd) || self.b.nk[i] == NodeKind::Hq {
+                continue;
+            }
+            let mut seen = Bits::EMPTY;
+            for &t in &self.b.road[i] {
+                let t = t as usize;
+                if self.can_land(p, t) {
+                    seen.set(t);
+                    out.push(Mv::new(i as u32, t as u32));
+                }
+            }
+            if self.b.rail[i].is_empty() {
+                continue;
+            }
+            if cd == ENG {
+                let mut seen_walk = Bits::EMPTY;
+                seen_walk.set(i);
+                let mut stack: Vec<u32> = vec![i as u32];
+                while let Some(cur) = stack.pop() {
+                    for &nb in &self.b.rail[cur as usize] {
+                        let nb = nb as usize;
+                        if seen_walk.get(nb) {
+                            continue;
+                        }
+                        if self.code[nb] == EMPTY {
+                            seen_walk.set(nb);
+                            if !seen.get(nb) {
+                                seen.set(nb);
+                                out.push(Mv::new(i as u32, nb as u32));
+                            }
+                            stack.push(nb as u32);
+                        } else if self.can_land(p, nb) && !seen.get(nb) {
+                            seen.set(nb);
+                            out.push(Mv::new(i as u32, nb as u32));
+                        }
+                    }
+                }
+            } else {
+                for &(li, pos) in &self.b.lines_of[i] {
+                    let line = &self.b.lines[li as usize];
+                    let mut k = pos as usize + 1;
+                    while k < line.len() {
+                        let t = line[k] as usize;
+                        if self.code[t] == EMPTY {
+                            if !seen.get(t) {
+                                seen.set(t);
+                                out.push(Mv::new(i as u32, t as u32));
+                            }
+                        } else {
+                            if self.can_land(p, t) && !seen.get(t) {
+                                seen.set(t);
+                                out.push(Mv::new(i as u32, t as u32));
+                            }
+                            break;
+                        }
+                        k += 1;
+                    }
+                    let mut k = pos as usize;
+                    while k > 0 {
+                        k -= 1;
+                        let t = line[k] as usize;
+                        if self.code[t] == EMPTY {
+                            if !seen.get(t) {
+                                seen.set(t);
+                                out.push(Mv::new(i as u32, t as u32));
+                            }
+                        } else {
+                            if self.can_land(p, t) && !seen.get(t) {
+                                seen.set(t);
+                                out.push(Mv::new(i as u32, t as u32));
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn reveal_flag_of(&mut self, p: u8) {
+        if !self.reveal_flag {
+            return;
+        }
+        for i in 0..self.b.n {
+            if self.owner[i] == p && self.code[i] == FLAG {
+                self.known[i] = FLAG;
+            }
+        }
+    }
+
+    fn remove_piece(&mut self, i: usize) {
+        let c = self.code[i];
+        let o = self.owner[i];
+        if c == CIC {
+            self.reveal_flag_of(o);
+        }
+        self.code[i] = EMPTY;
+        self.owner[i] = NOBODY;
+        self.known[i] = EMPTY;
+    }
+
+    pub fn eliminate(&mut self, p: u8) {
+        self.alive[p as usize] = false;
+        for i in 0..self.b.n {
+            if self.owner[i] == p {
+                self.code[i] = EMPTY;
+                self.owner[i] = NOBODY;
+                self.known[i] = EMPTY;
+            }
+        }
+    }
+
+    /// Apply a legal move and update the status. Returns what happened.
+    pub fn apply(&mut self, mv: Mv) -> Hist {
+        let from = mv.from as usize;
+        let to = mv.to as usize;
+        let p = self.turn;
+        let att = self.code[from];
+        let def = self.code[to];
+        debug_assert!(att != EMPTY && self.owner[from] == p);
+        let mut h = Hist {
+            player: p,
+            from: mv.from,
+            to: mv.to,
+            att,
+            def,
+            fight: Fight::Moved,
+        };
+        self.ply += 1;
+        let victim = if def != EMPTY { self.owner[to] } else { NOBODY };
+
+        if def == EMPTY {
+            self.code[to] = att;
+            self.owner[to] = p;
+            if self.known[from] != EMPTY {
+                self.known[to] = self.known[from];
+            }
+            self.code[from] = EMPTY;
+            self.owner[from] = NOBODY;
+            self.known[from] = EMPTY;
+            self.quiet += 1;
+            h.fight = Fight::Moved;
+        } else {
+            let f = fight(att, def);
+            h.fight = f;
+            self.quiet = 0;
+            match f {
+                Fight::Moved => unreachable!(),
+                Fight::FlagTaken => {
+                    self.remove_piece(from);
+                    self.code[to] = att;
+                    self.owner[to] = p;
+                    self.known[to] = EMPTY;
+                    self.eliminate(victim);
+                }
+                Fight::BothDie => {
+                    self.remove_piece(from);
+                    self.remove_piece(to);
+                }
+                Fight::AttackerWins => {
+                    let mine_was_here = def == MINE;
+                    self.remove_piece(to);
+                    self.code[to] = att;
+                    self.owner[to] = p;
+                    self.known[to] = EMPTY;
+                    self.remove_piece(from);
+                    if mine_was_here {
+                        // Engineer survived; everyone saw the mine.
+                        self.known[to] = EMPTY;
+                    }
+                }
+                Fight::DefenderWins => {
+                    self.remove_piece(from);
+                    if def == MINE {
+                        self.known[to] = MINE;
+                    }
+                }
+            }
+        }
+        self.history.push(h);
+        self.end_turn();
+        h
+    }
+
+    fn team_has_piece(&self, t: u8) -> bool {
+        (0..4).any(|p| {
+            self.seats[p] && self.teams[p] == t && self.alive[p]
+        })
+    }
+
+    fn team_present(&self, t: u8) -> bool {
+        (0..4).any(|p| self.seats[p] && self.teams[p] == t)
+    }
+
+    fn update_status(&mut self) {
+        if self.status != Status::Playing {
+            return;
+        }
+        for t in 0..2u8 {
+            if self.team_present(t) && !self.team_has_piece(t) {
+                self.status = Status::Finished { winner: 1 - t };
+                return;
+            }
+        }
+        if self.quiet >= self.draw_after {
+            self.status = Status::Draw;
+        }
+    }
+
+    fn end_turn(&mut self) {
+        self.update_status();
+        if self.status != Status::Playing {
+            return;
+        }
+        let mut guard = 0;
+        loop {
+            guard += 1;
+            if guard > 16 {
+                self.status = Status::Draw;
+                return;
+            }
+            self.turn = (self.turn + 1) % 4;
+            if !self.seats[self.turn as usize] || !self.alive[self.turn as usize] {
+                continue;
+            }
+            let mut v = Vec::new();
+            self.gen_moves(&mut v);
+            if v.is_empty() {
+                // A player with no legal move loses.
+                let p = self.turn;
+                self.eliminate(p);
+                self.update_status();
+                if self.status != Status::Playing {
+                    return;
+                }
+                continue;
+            }
+            return;
+        }
+    }
+
+    /// Is this move legal for the player to move?
+    pub fn is_legal(&self, mv: Mv) -> bool {
+        if mv.from as usize >= self.b.n || mv.to as usize >= self.b.n {
+            return false;
+        }
+        if self.owner[mv.from as usize] != self.turn {
+            return false;
+        }
+        let cd = self.code[mv.from as usize];
+        if !is_mobile(cd) || self.b.nk[mv.from as usize] == NodeKind::Hq {
+            return false;
+        }
+        let mut v = Vec::new();
+        self.gen_moves(&mut v);
+        v.contains(&mv)
+    }
+
+    /// Build a fresh game with one full layout for every player.
+    pub fn from_layouts(
+        b: Arc<Board>,
+        vis: Visibility,
+        seats: [bool; 4],
+        layouts: &[(u8, u32, u8)],
+    ) -> Game {
+        let mut g = Game::with_seats(b, vis, seats);
+        for &(p, node, code) in layouts {
+            g.force_place(p, node, code);
+        }
+        g
+    }
+
+    /// Legal moves for a specific player, ignoring the turn order.
+    pub fn moves_for(&self, p: u8) -> Vec<Mv> {
+        let mut t = self.clone_light();
+        t.turn = p;
+        let mut v = Vec::new();
+        t.gen_moves(&mut v);
+        v
+    }
+
+    /// Sample a full position consistent with what `viewer` knows.
+    pub fn determinize(&self, viewer: u8, rng: &mut Rng) -> Game {
+        let mut g = self.clone_light();
+        for p in 0..4u8 {
+            if !self.seats[p as usize] || !self.alive[p as usize] {
+                continue;
+            }
+            let mut avail = [0u8; NUM_CODES];
+            for c in 1..NUM_CODES as u8 {
+                avail[c as usize] = code_count(c);
+            }
+            let mut unknown: Vec<usize> = Vec::new();
+            for i in 0..self.b.n {
+                if self.owner[i] != p {
+                    continue;
+                }
+                let v = self.visible(viewer, i);
+                if v != EMPTY {
+                    avail[v as usize] = avail[v as usize].saturating_sub(1);
+                } else {
+                    unknown.push(i);
+                }
+            }
+            if unknown.is_empty() {
+                continue;
+            }
+            // Flag must sit in an own headquarters.
+            if avail[FLAG as usize] > 0 {
+                let hqs: Vec<usize> = unknown
+                    .iter()
+                    .copied()
+                    .filter(|&i| self.b.nk[i] == NodeKind::Hq)
+                    .collect();
+                if let Some(&idx) = rng.pick(&hqs) {
+                    g.code[idx] = FLAG;
+                    avail[FLAG as usize] -= 1;
+                    unknown.retain(|&x| x != idx);
+                }
+            }
+            // Mines can only be in the last two rows.
+            while avail[MINE as usize] > 0 {
+                let cand: Vec<usize> = unknown
+                    .iter()
+                    .copied()
+                    .filter(|&i| self.b.local_row(i as u32) >= 5)
+                    .collect();
+                let idx = match rng.pick(&cand) {
+                    Some(&i) => i,
+                    None => break,
+                };
+                g.code[idx] = MINE;
+                avail[MINE as usize] -= 1;
+                unknown.retain(|&x| x != idx);
+            }
+            avail[MINE as usize] = 0;
+            // Everything else at random from what is left.
+            for &idx in unknown.iter() {
+                let total: u32 = (1..NUM_CODES).map(|c| avail[c] as u32).sum();
+                if total == 0 {
+                    break;
+                }
+                let mut pick = rng.below(total);
+                let mut chosen = 0u8;
+                for c in 1..NUM_CODES {
+                    if (avail[c] as u32) > pick {
+                        chosen = c as u8;
+                        break;
+                    }
+                    pick -= avail[c] as u32;
+                }
+                if chosen != 0 {
+                    g.code[idx] = chosen;
+                    avail[chosen as usize] -= 1;
+                }
+            }
+        }
+        g
+    }
+
+    /// Codes that are still unplaced for a player, by kind (a simple summary).
+    pub fn remaining_codes(&self, p: u8) -> [u8; NUM_CODES] {
+        let mut avail = [0u8; NUM_CODES];
+        for c in 1..NUM_CODES as u8 {
+            avail[c as usize] = code_count(c);
+        }
+        for i in 0..self.b.n {
+            if self.owner[i] == p {
+                avail[self.code[i] as usize] = avail[self.code[i] as usize].saturating_sub(1);
+            }
+        }
+        avail
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::MapKind;
+    use crate::setup;
+
+    fn empty_game(map: MapKind) -> Game {
+        Game::new(Arc::new(Board::new(map)), Visibility::All)
+    }
+
+    fn game_with(map: MapKind, vis: Visibility, seats: [bool; 4]) -> Game {
+        Game::with_seats(Arc::new(Board::new(map)), vis, seats)
+    }
+
+    #[test]
+    fn road_and_rail_moves() {
+        let mut g = empty_game(MapKind::Four);
+        // North front-left corner: on the side line, the arc and the front row.
+        let corner = g.b.node(0, 1, 1);
+        g.force_place(0, corner, CIC);
+        let moves = g.moves_for(0);
+        let can = |n: u32| moves.iter().any(|m| m.to == n);
+        assert!(can(g.b.node(0, 1, 3)), "along the front row");
+        assert!(can(g.b.node(0, 5, 1)), "along the side line");
+        assert!(can(g.b.node(2, 1, 1)), "through the centre");
+        assert!(can(g.b.node(3, 5, 1)), "around the curved corner");
+        assert!(!can(124u32), "no right angle turn");
+    }
+
+    #[test]
+    fn engineer_turns() {
+        let mut g = empty_game(MapKind::Four);
+        let mid = g.b.node(0, 1, 3);
+        g.force_place(0, mid, ENG);
+        let moves = g.moves_for(0);
+        // Node 121 is the centre top middle point; reaching it from the front
+        // line middle needs one turn along the railways.
+        assert!(moves.iter().any(|m| m.to == 121));
+        assert!(moves.iter().any(|m| m.to == 120), "engineer turns at 121");
+        g.clear_square(mid);
+        g.force_place(0, mid, CIC);
+        let mv = g.moves_for(0);
+        assert!(!mv.iter().any(|m| m.to == 120), "others may not turn");
+    }
+
+    #[test]
+    fn hq_locks_piece() {
+        let mut g = empty_game(MapKind::Two);
+        let hq = g.b.hq[0][0];
+        g.force_place(0, hq, CIC);
+        g.turn = 0;
+        assert!(g.moves_for(0).is_empty());
+    }
+
+    #[test]
+    fn camp_is_safe() {
+        let mut g = empty_game(MapKind::Two);
+        let camp = g.b.node(0, 3, 3);
+        let next = g.b.road[camp as usize][0];
+        g.force_place(0, camp, ENG);
+        // Enemy next to the camp may not take it.
+        g.force_place(2, next, CIC);
+        g.turn = 2;
+        let mv = g.moves_for(2);
+        assert!(!mv.iter().any(|m| m.to == camp));
+    }
+
+    #[test]
+    fn mine_rules() {
+        let mut g = game_with(MapKind::Two, Visibility::Dark, [true, false, true, false]);
+        let mine = g.b.node(2, 6, 1);
+        g.force_place(2, mine, MINE);
+        let near = g.b.node(2, 5, 1);
+        g.force_place(0, near, DIV);
+        g.force_place(2, g.b.node(2, 3, 1), ENG);
+        let moves = g.moves_for(0);
+        assert!(moves.iter().any(|m| m.to == mine), "mine is attackable");
+        let mv = *moves.iter().find(|m| m.to == mine).unwrap();
+        g.turn = 0;
+        let h = g.apply(mv);
+        assert_eq!(h.fight, Fight::DefenderWins);
+        assert_eq!(g.code[mine as usize], MINE);
+        assert_eq!(g.known[mine as usize], MINE, "surviving mine is revealed");
+    }
+
+    #[test]
+    fn flag_capture_ends_game() {
+        let mut g = game_with(MapKind::Two, Visibility::All, [true, false, true, false]);
+        let flag = g.b.hq[2][0];
+        let adj = g.b.node(2, 5, 2);
+        g.force_place(2, flag, FLAG);
+        g.force_place(0, adj, CIC);
+        let mv = g.moves_for(0).into_iter().find(|m| m.to == flag).unwrap();
+        g.turn = 0;
+        g.apply(mv);
+        assert_eq!(g.status, Status::Finished { winner: 0 });
+        assert!(!g.alive[2]);
+    }
+
+    #[test]
+    fn no_move_eliminates() {
+        let mut g = game_with(MapKind::Two, Visibility::All, [true, false, true, false]);
+        // Player 2 has only a flag in a headquarters: no legal move.
+        let flag = g.b.hq[2][0];
+        g.force_place(2, flag, FLAG);
+        g.force_place(0, g.b.hq[0][0], FLAG);
+        g.force_place(0, g.b.node(0, 1, 1), CIC);
+        g.turn = 0;
+        let mv = g.moves_for(0)[0];
+        g.apply(mv);
+        assert!(!g.alive[2]);
+        assert_eq!(g.status, Status::Finished { winner: 0 });
+    }
+
+    #[test]
+    fn quiet_draw() {
+        let mut g = empty_game(MapKind::Two);
+        g.force_place(0, g.b.hq[0][0], FLAG);
+        g.force_place(0, g.b.node(0, 3, 1), ENG);
+        g.force_place(2, g.b.hq[2][0], FLAG);
+        g.force_place(2, g.b.node(2, 3, 1), ENG);
+        g.draw_after = 6;
+        g.turn = 0;
+        let mut guard = 0;
+        while g.status == Status::Playing && guard < 60 {
+            guard += 1;
+            let moves = g.legal_moves();
+            let quiet = moves.into_iter().find(|m| g.code[m.to as usize] == EMPTY);
+            match quiet {
+                Some(m) => {
+                    g.apply(m);
+                }
+                None => break,
+            }
+        }
+        assert_eq!(g.status, Status::Draw);
+    }
+
+    #[test]
+    fn setup_validation() {
+        let b = Board::new(MapKind::Two);
+        let mut rng = Rng::new(3);
+        let layout = setup::random_layout(&b, 0, &mut rng);
+        assert_eq!(layout.len(), 25);
+        assert!(setup::validate(&b, 0, &layout).is_ok());
+    }
+
+    #[test]
+    fn determinize_keeps_visible_pieces() {
+        let b = Arc::new(Board::new(MapKind::Two));
+        let mut rng = Rng::new(11);
+        let lay0 = setup::random_layout(&b, 0, &mut rng);
+        let lay2 = setup::random_layout(&b, 2, &mut rng);
+        let seats = [true, false, true, false];
+        let mut g = Game::with_seats(b.clone(), Visibility::Dark, seats);
+        for (n, c) in lay0 {
+            g.force_place(0, n, c);
+        }
+        for (n, c) in lay2 {
+            g.force_place(2, n, c);
+        }
+        let mut r2 = Rng::new(5);
+        let d = g.determinize(0, &mut r2);
+        for i in 0..b.n {
+            if g.owner[i] == 0 {
+                assert_eq!(d.code[i], g.code[i]);
+            }
+        }
+        // Total piece counts must stay right for player 2.
+        let mut cnt = [0u8; NUM_CODES];
+        for i in 0..b.n {
+            if d.owner[i] == 2 {
+                cnt[d.code[i] as usize] += 1;
+            }
+        }
+        for c in 1..NUM_CODES as u8 {
+            assert_eq!(cnt[c as usize], code_count(c), "code {}", c);
+        }
+    }
+}
