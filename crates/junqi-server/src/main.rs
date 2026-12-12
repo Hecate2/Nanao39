@@ -408,15 +408,40 @@ fn handle(mut s: TcpStream, rooms: &Rooms, web: &str) {
                 None => return fail(&mut s, "404 Not Found", "no such room"),
             };
             match room.advice(seat) {
-                Ok((mv, score, ms)) => json_resp(
-                    &mut s,
-                    &Json::obj(vec![
-                        ("from", Json::num(mv.from as f64)),
-                        ("to", Json::num(mv.to as f64)),
-                        ("score", Json::num(score as f64)),
-                        ("ms", Json::num(ms as f64)),
-                    ]),
-                ),
+                Ok((mv, score, ms, ex)) => {
+                    let reasons: Vec<Json> =
+                        ex.lines().into_iter().map(|l| Json::str(&l)).collect();
+                    let counts = |v: &Vec<(u8, u32)>| -> Json {
+                        Json::Arr(
+                            v.iter()
+                                .map(|&(c, k)| {
+                                    Json::obj(vec![
+                                        ("c", Json::num(c as f64)),
+                                        ("n", Json::num(k as f64)),
+                                    ])
+                                })
+                                .collect(),
+                        )
+                    };
+                    json_resp(
+                        &mut s,
+                        &Json::obj(vec![
+                            ("from", Json::num(mv.from as f64)),
+                            ("to", Json::num(mv.to as f64)),
+                            ("score", Json::num(score as f64)),
+                            ("ms", Json::num(ms as f64)),
+                            ("reasons", Json::Arr(reasons)),
+                            ("facts", Json::obj(vec![
+                                ("samples", Json::num(ex.samples as f64)),
+                                ("captures", counts(&ex.captures)),
+                                ("losses", counts(&ex.losses)),
+                                ("quiet", Json::num(ex.quiet as f64)),
+                                ("wins", Json::num(ex.wins as f64)),
+                                ("target_rank_floor", Json::num(ex.target_rank_floor as f64)),
+                            ])),
+                        ]),
+                    )
+                }
                 Err(e) => fail(&mut s, "400 Bad Request", &e),
             }
         }

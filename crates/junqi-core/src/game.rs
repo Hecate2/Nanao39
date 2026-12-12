@@ -415,7 +415,10 @@ impl Game {
             match f {
                 Fight::Moved => unreachable!(),
                 Fight::FlagTaken => {
-                    self.remove_piece(from);
+                    // The attacker survives and moves onto the flag square:
+                    // clearing `from` must not count as "the piece died"
+                    // (that would reveal our own flag if the attacker is 司令).
+                    self.clear_square(mv.from);
                     self.code[to] = att;
                     self.owner[to] = p;
                     self.known[to] = EMPTY;
@@ -431,7 +434,7 @@ impl Game {
                     self.code[to] = att;
                     self.owner[to] = p;
                     self.known[to] = seen;
-                    self.remove_piece(from);
+                    self.clear_square(mv.from); // the attacker lives on
                 }
                 Fight::DefenderWins => {
                     self.remove_piece(from);
@@ -548,46 +551,83 @@ impl Game {
         self.determinize_with(viewer, rng, true)
     }
 
+    /// What the move log says about the enemy: a lower bound on the rank of a
+    /// survivor, and whether it can be a mine or a bomb.
+    ///
+    /// Beliefs belong to a *piece*, not to a square. Replay the log in order so
+    /// that when a piece leaves a square its constraint leaves with it (and is
+    /// carried to the destination), instead of haunting the square forever.
+    fn beliefs(
+        &self,
+        viewer: u8,
+        bounds: bool,
+    ) -> ([u8; MAX_NODES], [bool; MAX_NODES], [bool; MAX_NODES]) {
+        let mut lo = [0u8; MAX_NODES];
+        let mut no_mine = [false; MAX_NODES];
+        let mut no_bomb = [false; MAX_NODES];
+        if !bounds {
+            return (lo, no_mine, no_bomb);
+        }
+        let my_team = self.teams[viewer as usize];
+        for h in &self.history {
+            let from = h.from as usize;
+            let to = h.to as usize;
+            let enemy_attacker = self.teams[h.player as usize] != my_team;
+            // The attacker leaves `from`; the occupant of `to` is about to
+            // change. Drop both squares' old constraints first.
+            let (carry_lo, carry_nm, carry_nb) = (lo[from], no_mine[from], no_bomb[from]);
+            lo[from] = 0;
+            no_mine[from] = false;
+            no_bomb[from] = false;
+            lo[to] = 0;
+            no_mine[to] = false;
+            no_bomb[to] = false;
+            match h.fight {
+                Fight::Moved | Fight::AttackerWins => {
+                    if !enemy_attacker {
+                        continue; // our own piece; we know it already
+                    }
+                    // The enemy attacker now stands on `to`, still carrying
+                    // whatever a previous fight taught us about it.
+                    lo[to] = carry_lo;
+                    no_mine[to] = carry_nm;
+                    no_bomb[to] = carry_nb;
+                    if h.fight == Fight::AttackerWins && rank(h.def) > 0 {
+                        lo[to] = lo[to].max(rank(h.def) + 1);
+                        no_bomb[to] = true;
+                    }
+                }
+                Fight::DefenderWins => {
+                    if enemy_attacker || h.att == BOMB {
+                        continue; // our defender survived, or both died
+                    }
+                    // Our attack failed: the enemy defender is still on `to`.
+                    if rank(h.att) > 0 {
+                        lo[to] = lo[to].max(rank(h.att) + 1);
+                    }
+                    no_bomb[to] = true; // a bomb would have killed both
+                    if h.att == ENG {
+                        no_mine[to] = true; // an engineer would have cleared it
+                    }
+                }
+                Fight::BothDie | Fight::FlagTaken => {}
+            }
+        }
+        (lo, no_mine, no_bomb)
+    }
+
+    /// Lowest rank this seat can rule out for the enemy piece on `node`.
+    /// 0 means "no idea".
+    pub fn rank_floor(&self, viewer: u8, node: u32) -> u8 {
+        let (lo, _, _) = self.beliefs(viewer, true);
+        lo[node as usize]
+    }
+
     /// Sample a position. With `bounds` set, the move log is also used to
     /// narrow the rank of enemy pieces that survived a fight.
     pub fn determinize_with(&self, viewer: u8, rng: &mut Rng, bounds: bool) -> Game {
         let mut g = self.clone_light();
-        // A survivor of a fight can be pinned down: if our 旅长 attacked and
-        // died, the piece there is stronger than a 旅长 (or a mine, which only
-        // an engineer can kill).
-        let mut lo = [0u8; MAX_NODES];
-        let mut no_mine = [false; MAX_NODES];
-        let mut no_bomb = [false; MAX_NODES];
-        if bounds {
-            let my_team = self.teams[viewer as usize];
-            for h in &self.history {
-                let node = h.to as usize;
-                if self.teams[h.player as usize] == my_team {
-                    // We attacked and our piece died: the defender is still
-                    // there and is stronger. A bomb would have taken both.
-                    if h.fight == Fight::DefenderWins {
-                        if h.att == BOMB {
-                            continue;
-                        }
-                        let ra = rank(h.att);
-                        if ra > 0 {
-                            lo[node] = lo[node].max(ra + 1);
-                        }
-                        no_bomb[node] = true;
-                        if h.att == ENG {
-                            no_mine[node] = true;
-                        }
-                    }
-                } else if h.fight == Fight::AttackerWins {
-                    // An enemy attacker survived and stands there now.
-                    let rd = rank(h.def);
-                    if rd > 0 {
-                        lo[node] = lo[node].max(rd + 1);
-                    }
-                    no_bomb[node] = true;
-                }
-            }
-        }
+        let (lo, no_mine, no_bomb) = self.beliefs(viewer, bounds);
         // A piece that arrived at a point by moving cannot be a mine or the
         // flag: both never move. This uses the move log as a free belief
         // update and makes the sampled positions much more realistic.
@@ -870,6 +910,53 @@ mod tests {
         g.force_place(1, target, ENG);
         g.force_place(0, near, CIC);
         assert!(g.moves_for(0).iter().any(|m| m.to == target));
+    }
+
+    #[test]
+    fn winning_cic_keeps_own_flag_hidden() {
+        let mut g = game_with(MapKind::Two, Visibility::Dark, [true, false, true, false]);
+        let my_flag = g.b.hq[0][0];
+        let my_cic = g.b.node(0, 3, 1);
+        let victim = g.b.node(2, 5, 1);
+        g.force_place(0, my_flag, FLAG);
+        g.force_place(0, my_cic, CIC);
+        g.force_place(2, victim, PLT);
+        g.turn = 0;
+        let mv = g
+            .moves_for(0)
+            .into_iter()
+            .find(|m| m.from == my_cic && m.to == victim)
+            .unwrap();
+        assert_eq!(g.apply(mv).fight, Fight::AttackerWins);
+        assert_eq!(
+            g.known[my_flag as usize],
+            EMPTY,
+            "a surviving 司令 must not expose our own flag"
+        );
+    }
+
+    #[test]
+    fn rank_floor_follows_the_piece_not_the_square() {
+        let mut g = game_with(MapKind::Two, Visibility::Dark, [true, false, true, false]);
+        let x = g.b.node(2, 5, 1);
+        let near = g.b.node(2, 4, 1);
+        let y = g.b.node(2, 3, 1);
+        g.force_place(0, near, PLT);
+        g.force_place(2, x, DIV);
+        g.turn = 0;
+        let mv = g
+            .moves_for(0)
+            .into_iter()
+            .find(|m| m.from == near && m.to == x)
+            .unwrap();
+        g.apply(mv);
+        assert!(g.rank_floor(0, x) > rank(PLT), "defender is stronger");
+
+        g.turn = 2;
+        let mv2 = g.moves_for(2).into_iter().find(|m| m.from == x && m.to == y).unwrap();
+        g.apply(mv2);
+        assert_eq!(g.rank_floor(0, x), 0, "departed piece must not haunt the old square");
+        assert!(g.rank_floor(0, y) > rank(PLT), "constraint travels with the piece");
     }
 
     #[test]

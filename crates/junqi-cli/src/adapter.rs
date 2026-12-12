@@ -145,10 +145,15 @@ fn handle(cmd: &str, req: &Json, game: &mut Option<Game>) -> Result<Json, String
             match bot.choose(g, seat) {
                 Some(mv) => {
                     let ms = t0.elapsed().as_millis() as u64;
+                    let mut rng = Rng::new(int(req, "seed", 5) as u64 | 1);
+                    let ex = junqi_ai::explain(g, seat, mv, &Weights::default(), 6, &mut rng);
+                    let reasons: Vec<Json> =
+                        ex.lines().into_iter().map(|l| Json::str(&l)).collect();
                     Ok(Json::obj(vec![
                         ("from", Json::num(mv.from as f64)),
                         ("to", Json::num(mv.to as f64)),
                         ("ms", Json::num(ms as f64)),
+                        ("reasons", Json::Arr(reasons)),
                     ]))
                 }
                 None => Err("no legal move".to_string()),

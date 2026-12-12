@@ -226,10 +226,6 @@ impl Room {
         Ok(())
     }
 
-    pub fn apply(&mut self, seat: u8, from: u32, to: u32) -> Result<(), String> {
-        self.apply_with(seat, from, to, Reported::Auto)
-    }
-
     pub fn apply_with(
         &mut self,
         seat: u8,
@@ -284,16 +280,19 @@ impl Room {
         }
     }
 
-    /// Best move for a seat, computed from that seat's information only.
-    pub fn advice(&self, seat: u8) -> Result<(Mv, f32, u64), String> {
+    /// Best move for a seat, computed from that seat's information only, with
+    /// the reason it was picked.
+    pub fn advice(&self, seat: u8) -> Result<(Mv, f32, u64, junqi_ai::Explain), String> {
         let g = self.game.as_ref().ok_or("game not started")?;
         if g.status != Status::Playing {
             return Err("game is over".into());
         }
         let t0 = std::time::Instant::now();
+        let mut rng = Rng::new(now_ms() | 1);
         let mut bot = PimcBot::new(now_ms() | 1, Weights::default(), 2, 4);
         let mv = bot.choose(g, seat).ok_or("no move")?;
-        Ok((mv, 0.0, t0.elapsed().as_millis() as u64))
+        let ex = junqi_ai::explain(g, seat, mv, &Weights::default(), 6, &mut rng);
+        Ok((mv, 0.0, t0.elapsed().as_millis() as u64, ex))
     }
 
     fn events(&self) -> Json {

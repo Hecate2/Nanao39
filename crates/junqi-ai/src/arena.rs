@@ -121,7 +121,7 @@ pub fn play_game4(
     let board = Arc::new(Board::new(MapKind::Four));
     let mut rng = Rng::new(seed);
     let mut g = Game::with_seats(board.clone(), vis, [true; 4]);
-    let mut bots: [&mut dyn Bot; 4] = [s0, s1, s2, s3];
+    let bots: [&mut dyn Bot; 4] = [s0, s1, s2, s3];
     for p in 0..4usize {
         let l = bots[p].layout(&board, p as u8, &mut rng);
         for (n, c) in l {

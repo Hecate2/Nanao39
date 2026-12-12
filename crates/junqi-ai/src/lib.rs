@@ -1,13 +1,15 @@
 pub mod arena;
 pub mod bot;
 pub mod eval;
+pub mod explain;
 pub mod search;
 pub mod train;
 pub mod tune;
 
 pub use arena::{match_bots, play_game, GameResult, MatchStats};
 pub use bot::{layout_score, Bot, GreedyBot, MctsBot, PimcBot, RandomBot};
-pub use eval::{eval, quick_value, Weights};
+pub use eval::{eval, quick_value, terms, Terms, Weights};
+pub use explain::{explain, Explain};
 pub use search::{search, WIN};
 pub use train::{hill_climb, RoundLog, TrainCfg};
 pub use tune::{spsa, to_source, TuneCfg, TuneLog};

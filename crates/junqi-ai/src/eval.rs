@@ -23,6 +23,9 @@ pub struct Weights {
     pub flag_danger: f32,
     /// Extra value for every enemy mine still on the board.
     pub eng: f32,
+    /// Penalty for attacking a square whose owner is unknown, scaled by the
+    /// value of the attacking piece. A 司令 must not gamble.
+    pub gamble: f32,
 }
 
 impl Default for Weights {
@@ -39,6 +42,7 @@ impl Default for Weights {
             hanging: 0.0,
             flag_danger: 0.0,
             eng: 0.0,
+            gamble: 0.0,
         }
     }
 }
@@ -67,7 +71,7 @@ impl Weights {
     }
 
     /// Named knobs that hill climbing is allowed to change.
-    pub const KNOBS: usize = 17;
+    pub const KNOBS: usize = 18;
 
     pub fn knob(&self, i: usize) -> f32 {
         match i {
@@ -87,7 +91,8 @@ impl Weights {
             13 => self.hq_guard,
             14 => self.hanging,
             15 => self.flag_danger,
-            _ => self.eng,
+            16 => self.eng,
+            _ => self.gamble,
         }
     }
 
@@ -110,7 +115,8 @@ impl Weights {
             13 => self.hq_guard = v,
             14 => self.hanging = v,
             15 => self.flag_danger = v,
-            _ => self.eng = v,
+            16 => self.eng = v,
+            _ => self.gamble = v,
         }
     }
 }
@@ -178,8 +184,34 @@ fn neighbours(g: &Game) -> [u8; MAX_NODES] {
     near
 }
 
+/// The four parts of the score. `eval` is their sum; keeping them apart is
+/// what lets the engine explain a move.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Terms {
+    /// Piece values.
+    pub material: f32,
+    /// Forward progress, railways, camps and the centre.
+    pub position: f32,
+    /// Pieces standing where an enemy can take them.
+    pub risk: f32,
+    /// Flag safety: guards and enemy pressure.
+    pub flag: f32,
+}
+
+impl Terms {
+    pub fn total(&self) -> f32 {
+        self.material + self.position + self.risk + self.flag
+    }
+}
+
 /// Score of a position for one team (zero sum between the two teams).
 pub fn eval(g: &Game, team: u8, w: &Weights) -> f32 {
+    terms(g, team, w).total()
+}
+
+/// The same score, split into parts.
+pub fn terms(g: &Game, team: u8, w: &Weights) -> Terms {
+    let mut out = Terms::default();
     let near = if w.hanging > 0.0 || w.flag_danger > 0.0 {
         Some(neighbours(g))
     } else {
@@ -193,7 +225,6 @@ pub fn eval(g: &Game, team: u8, w: &Weights) -> f32 {
             }
         }
     }
-    let mut s = 0.0;
     for i in 0..g.b.n {
         let c = g.code[i];
         if c == EMPTY {
@@ -202,17 +233,19 @@ pub fn eval(g: &Game, team: u8, w: &Weights) -> f32 {
         let p = g.owner[i];
         let mine_team = g.teams[p as usize];
         let own = mine_team == team;
-        let mut v = w.mat[c as usize];
+        let sign = if own { 1.0 } else { -1.0 };
+        let mut pos = 0.0;
+        let mut risk = 0.0;
         if c != MINE && c != FLAG {
-            v += w.advance * progress(g, p, i);
+            pos += w.advance * progress(g, p, i);
             if g.b.on_rail(i as u32) {
-                v += w.rail;
+                pos += w.rail;
             }
             if g.b.nk[i as usize] == NodeKind::Camp {
-                v += w.camp;
+                pos += w.camp;
             }
             if c == ENG && w.eng > 0.0 {
-                v += w.eng * enemy_mines[1 - mine_team as usize];
+                pos += w.eng * enemy_mines[1 - mine_team as usize];
             }
             if let Some(near) = &near {
                 let mut friend = false;
@@ -227,19 +260,17 @@ pub fn eval(g: &Game, team: u8, w: &Weights) -> f32 {
                     }
                 }
                 if enemy {
-                    let risk = if friend { 0.25 } else { 0.8 };
-                    v -= w.hanging * w.mat[c as usize] * risk;
+                    let scale = if friend { 0.25 } else { 0.8 };
+                    risk -= w.hanging * w.mat[c as usize] * scale;
                 }
             }
         }
         if g.b.home[i as usize] < 0 {
-            v += w.center;
+            pos += w.center;
         }
-        if own {
-            s += v;
-        } else {
-            s -= v;
-        }
+        out.material += sign * w.mat[c as usize];
+        out.position += sign * pos;
+        out.risk += sign * risk;
     }
     if w.hq_guard != 0.0 {
         for p in 0..4u8 {
@@ -255,7 +286,7 @@ pub fn eval(g: &Game, team: u8, w: &Weights) -> f32 {
                             guard += 1.0;
                         }
                     }
-                    s += sign * w.hq_guard * guard;
+                    out.flag += sign * w.hq_guard * guard;
                 }
             }
         }
@@ -278,13 +309,13 @@ pub fn eval(g: &Game, team: u8, w: &Weights) -> f32 {
                         }
                     }
                     if threat {
-                        s -= sign * w.flag_danger;
+                        out.flag -= sign * w.flag_danger;
                     }
                 }
             }
         }
     }
-    s
+    out
 }
 
 #[cfg(test)]

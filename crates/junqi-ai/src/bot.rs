@@ -19,6 +19,59 @@ pub fn shuffle_penalty(g: &Game, seat: u8, mv: Mv) -> f32 {
     0.0
 }
 
+/// How many enemy pieces of each code the seat cannot see. Used as the prior
+/// for "what could stand on that square".
+fn enemy_pool(g: &Game, seat: u8) -> [u8; NUM_CODES] {
+    let my_team = g.teams[seat as usize];
+    let mut pool = [0u8; NUM_CODES];
+    for p in 0..4u8 {
+        if !g.seats[p as usize] || g.teams[p as usize] == my_team {
+            continue;
+        }
+        for c in 1..NUM_CODES as u8 {
+            pool[c as usize] = pool[c as usize].saturating_add(code_count(c));
+        }
+    }
+    for i in 0..g.b.n {
+        if g.owner[i] == NOBODY || g.teams[g.owner[i] as usize] == my_team {
+            continue;
+        }
+        let v = g.visible(seat, i);
+        if v != EMPTY {
+            pool[v as usize] = pool[v as usize].saturating_sub(1);
+        }
+    }
+    pool
+}
+
+/// Expected value lost by attacking an unknown square with `att`.
+fn gamble(g: &Game, seat: u8, mv: Mv, pool: &[u8; NUM_CODES], w: &Weights) -> f32 {
+    let (from, to) = (mv.from as usize, mv.to as usize);
+    if g.code[to] == EMPTY || g.visible(seat, to) != EMPTY {
+        return 0.0;
+    }
+    let att = g.code[from];
+    let mut bad = 0.0f32;
+    let mut tot = 0.0f32;
+    for c in 1..NUM_CODES as u8 {
+        let n = pool[c as usize] as f32;
+        if n == 0.0 {
+            continue;
+        }
+        tot += n;
+        bad += n
+            * match fight(att, c) {
+                Fight::AttackerWins => 0.0,
+                Fight::BothDie => 0.5,
+                _ => 1.0,
+            };
+    }
+    if tot == 0.0 {
+        return 0.0;
+    }
+    w.gamble * w.mat[att as usize] * (bad / tot)
+}
+
 pub trait Bot: Send {
     fn name(&self) -> String;
 
@@ -178,6 +231,13 @@ impl Bot for PimcBot {
                     )
                 };
                 total[i] += v - shuffle_penalty(g, seat, mv);
+            }
+        }
+        if self.w.gamble > 0.0 {
+            let pool = enemy_pool(g, seat);
+            let k = self.samples.max(1) as f32;
+            for (i, &mv) in moves.iter().enumerate() {
+                total[i] -= k * gamble(g, seat, mv, &pool, &self.w);
             }
         }
         let mut bi = 0;

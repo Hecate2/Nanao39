@@ -574,7 +574,10 @@ $("btnAdvice").onclick = async () => {
   try {
     const a = await api("/api/advice", { room: S.room, key: S.key, seat: st.turn });
     S.advice = a;
-    $("advice").innerHTML = `建议 <b>${SEAT_NAME[st.turn]}</b>：<b>${a.from} → ${a.to}</b>（${a.ms} ms）`;
+    const why = (a.reasons || []).map(r => `<div>· ${r}</div>`).join("");
+    $("advice").innerHTML =
+      `建议 <b>${SEAT_NAME[st.turn]}</b>：<b>${a.from} → ${a.to}</b>（${a.ms} ms）` +
+      (why ? `<div class="why">${why}</div>` : "");
     render();
   } catch (e) {
     $("advice").textContent = e.message;
