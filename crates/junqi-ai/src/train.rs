@@ -65,7 +65,8 @@ pub fn hill_climb(
         );
         let st = match_bots(&mut a, &mut b, cfg.map, Visibility::Dark, cfg.games, seed + round as u64, 400);
         let score = st.score_a();
-        let accepted = score >= 0.5;
+        // Strict win condition: a 50 % round is noise, not progress.
+        let accepted = score > 0.5;
         if accepted {
             best = cand;
             best_score = score;

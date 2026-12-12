@@ -34,6 +34,20 @@ impl Default for Weights {
 }
 
 impl Weights {
+    /// Weights kept after a short hill-climbing run (see docs/AI.md).
+    pub fn tuned() -> Self {
+        Weights {
+            mat: [
+                0.0, 4000.0, 70.0, 103.6, 30.0, 48.6, 48.2, 75.0, 82.2, 132.2, 182.2, 230.9, 263.8,
+            ],
+            advance: 3.24,
+            rail: 4.15,
+            camp: 8.65,
+            center: 12.0,
+            hq_guard: 17.9,
+        }
+    }
+
     /// Named knobs that hill climbing is allowed to change.
     pub const KNOBS: usize = 14;
 
@@ -104,7 +118,7 @@ pub fn progress(g: &Game, owner: u8, node: usize) -> f32 {
     } else if g.teams[h as usize] == g.teams[owner as usize] {
         2.0
     } else {
-        6.0 + (6.0 - row) * 0.5
+        6.0 + (6.0 - row) * 0.15
     }
 }
 
@@ -136,15 +150,14 @@ pub fn eval(g: &Game, team: u8, w: &Weights) -> f32 {
             s -= v;
         }
     }
-    // Mines that stand next to the own flag are worth more.
+    // Mines that stand next to a flag are worth more, for both sides, so the
+    // score stays zero sum.
     if w.hq_guard != 0.0 {
         for p in 0..4u8 {
             if !g.seats[p as usize] || !g.alive[p as usize] {
                 continue;
             }
-            if g.teams[p as usize] != team {
-                continue;
-            }
+            let sign = if g.teams[p as usize] == team { 1.0 } else { -1.0 };
             for i in 0..g.b.n {
                 if g.owner[i] == p && g.code[i] == FLAG {
                     let mut guard = 0.0;
@@ -153,7 +166,7 @@ pub fn eval(g: &Game, team: u8, w: &Weights) -> f32 {
                             guard += 1.0;
                         }
                     }
-                    s += w.hq_guard * guard;
+                    s += sign * w.hq_guard * guard;
                 }
             }
         }

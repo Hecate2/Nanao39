@@ -32,7 +32,9 @@ fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
         "mcts" => Box::new(MctsBot::new(seed, 150, w)),
         "pimc1" => Box::new(PimcBot::new(seed, w, 1, 4)),
         "pimc2" => Box::new(PimcBot::new(seed, w, 2, 4)),
+        "pimc2t" => Box::new(PimcBot::new(seed, Weights::tuned(), 2, 4)),
         "pimc3" => Box::new(PimcBot::new(seed, w, 3, 2)),
+        "pimc3t" => Box::new(PimcBot::new(seed, Weights::tuned(), 3, 2)),
         other => panic!("unknown bot {}", other),
     }
 }
@@ -42,12 +44,16 @@ fn main() {
     let cmd = args.first().cloned().unwrap_or_else(|| "help".into());
     match cmd.as_str() {
         "bench" => bench(&args),
+        "match" => match_pair(&args),
+        "team" => team_match(&args),
         "train" => train(&args),
         "play" => play(&args),
         "adapter" => adapter::run(),
         _ => {
             println!("junqi commands:");
             println!("  bench  [--games N] [--map two|four]");
+            println!("  match  --a BOT --b BOT [--games N] [--map two|four] [--vis dark|all]");
+            println!("  team   --a BOT --b BOT [--games N] [--vis dark|all]   (four players, two teams)");
             println!("  train  [--rounds N] [--games N] [--depth D] [--samples S] [--map two|four]");
             println!("  play   [--map two|four] [--vis dark|all] [--seat 0|2] [--bot pimc2]");
             println!("  adapter   JSON line protocol on stdin/stdout (see docs/ADAPTER.md)");
@@ -83,6 +89,73 @@ fn bench(args: &[String]) {
             );
         }
     }
+}
+
+fn match_pair(args: &[String]) {
+    let games: u32 = num(args, "--games", 8);
+    let map = MapKind::parse(&arg(args, "--map", "two")).expect("bad map");
+    let vis = Visibility::parse(&arg(args, "--vis", "dark")).expect("bad vis");
+    let ka = arg(args, "--a", "greedy");
+    let kb = arg(args, "--b", "pimc2");
+    let mut a = make(&ka, 3);
+    let mut b = make(&kb, 9);
+    let st = match_bots(a.as_mut(), b.as_mut(), map, vis, games, 4242, 400);
+    println!(
+        "{} vs {}  map={} vis={}  score {:.2}  (+{} ={} -{})  {:>6.1} vs {:>6.1} ms  avg {} plies",
+        ka,
+        kb,
+        map.name(),
+        vis.name(),
+        st.score_a(),
+        st.a_wins,
+        st.draws,
+        st.b_wins,
+        st.ms_a,
+        st.ms_b,
+        st.plies / st.games.max(1)
+    );
+}
+
+/// Four seat match: team A on north+south, team B on east+west.
+fn team_match(args: &[String]) {
+    let games: u32 = num(args, "--games", 6);
+    let vis = Visibility::parse(&arg(args, "--vis", "dark")).expect("bad vis");
+    let ka = arg(args, "--a", "pimc2");
+    let kb = arg(args, "--b", "greedy");
+    let (mut aw, mut bw, mut dr) = (0u32, 0u32, 0u32);
+    let mut ms = 0.0f64;
+    for i in 0..games {
+        let mut s0 = make(&ka, 100 + i as u64);
+        let mut s1 = make(&kb, 200 + i as u64);
+        let mut s2 = make(&ka, 300 + i as u64);
+        let mut s3 = make(&kb, 400 + i as u64);
+        let r = junqi_ai::arena::play_game4(
+            s0.as_mut(),
+            s1.as_mut(),
+            s2.as_mut(),
+            s3.as_mut(),
+            vis,
+            900 + i as u64 * 17,
+            400,
+        );
+        ms += r.ms_a;
+        match r.winner {
+            Some(0) => aw += 1,
+            Some(1) => bw += 1,
+            _ => dr += 1,
+        }
+    }
+    println!(
+        "team match: north+south {} vs east+west {}  ({} games, vis={})  wins {} - {} draws {}  avg {:.1} ms/move",
+        ka,
+        kb,
+        games,
+        vis.name(),
+        aw,
+        bw,
+        dr,
+        ms / games.max(1) as f64
+    );
 }
 
 fn train(args: &[String]) {

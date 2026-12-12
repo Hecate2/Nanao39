@@ -233,35 +233,37 @@ impl Parser<'_> {
             return None;
         }
         self.i += 1;
-        let mut s = String::new();
+        let mut out: Vec<u8> = Vec::new();
         loop {
             let c = *self.b.get(self.i)?;
             self.i += 1;
             match c {
-                b'"' => return Some(s),
+                b'"' => return String::from_utf8(out).ok(),
                 b'\\' => {
                     let e = *self.b.get(self.i)?;
                     self.i += 1;
-                    match e {
-                        b'"' => s.push('"'),
-                        b'\\' => s.push('\\'),
-                        b'/' => s.push('/'),
-                        b'b' => s.push('\u{8}'),
-                        b'f' => s.push('\u{c}'),
-                        b'n' => s.push('\n'),
-                        b'r' => s.push('\r'),
-                        b't' => s.push('\t'),
+                    let ch = match e {
+                        b'"' => '"',
+                        b'\\' => '\\',
+                        b'/' => '/',
+                        b'b' => '\u{8}',
+                        b'f' => '\u{c}',
+                        b'n' => '\n',
+                        b'r' => '\r',
+                        b't' => '\t',
                         b'u' => {
                             let hex = std::str::from_utf8(self.b.get(self.i..self.i + 4)?).ok()?;
                             let n = u32::from_str_radix(hex, 16).ok()?;
                             self.i += 4;
-                            s.push(char::from_u32(n).unwrap_or('?'));
+                            char::from_u32(n).unwrap_or('?')
                         }
                         _ => return None,
-                    }
+                    };
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
                 }
                 c if c < 0x20 => return None,
-                c => s.push(c as char),
+                c => out.push(c),
             }
         }
     }

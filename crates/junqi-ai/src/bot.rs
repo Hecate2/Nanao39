@@ -58,12 +58,19 @@ impl Bot for RandomBot {
 
 pub struct GreedyBot {
     pub w: Weights,
+    /// A single sampled position makes the bot overconfident about unknown
+    /// enemy pieces, so the score of each move is averaged over samples.
+    pub samples: u32,
     pub rng: Rng,
 }
 
 impl GreedyBot {
     pub fn new(seed: u64, w: Weights) -> GreedyBot {
-        GreedyBot { w, rng: Rng::new(seed) }
+        GreedyBot {
+            w,
+            samples: 4,
+            rng: Rng::new(seed),
+        }
     }
 }
 
@@ -77,28 +84,25 @@ impl Bot for GreedyBot {
             return None;
         }
         let team = g.teams[seat as usize];
-        // Only look at what this seat can see.
-        let det = g.determinize(seat, &mut self.rng);
-        let mut best: Vec<Mv> = Vec::new();
-        let mut bv = f32::NEG_INFINITY;
-        for &mv in &moves {
-            let mut c = det.clone_light();
-            c.turn = seat;
-            c.apply(mv);
-            let v = eval(&c, team, &self.w) - shuffle_penalty(g, seat, mv);
-            if v > bv + 0.01 {
-                bv = v;
-                best.clear();
-                best.push(mv);
-            } else if (v - bv).abs() <= 0.01 {
-                best.push(mv);
+        let mut total = vec![0.0f32; moves.len()];
+        for _ in 0..self.samples.max(1) {
+            let det = g.determinize(seat, &mut self.rng);
+            for (i, &mv) in moves.iter().enumerate() {
+                let mut c = det.clone_light();
+                c.turn = seat;
+                c.apply(mv);
+                total[i] += eval(&c, team, &self.w) - shuffle_penalty(g, seat, mv);
             }
         }
-        if best.is_empty() {
-            return None;
+        let mut bi = 0;
+        let mut bv = f32::NEG_INFINITY;
+        for (i, &v) in total.iter().enumerate() {
+            if v > bv + 0.001 {
+                bv = v;
+                bi = i;
+            }
         }
-        let i = self.rng.below(best.len() as u32) as usize;
-        Some(best[i])
+        Some(moves[bi])
     }
 }
 
