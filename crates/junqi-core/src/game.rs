@@ -500,7 +500,26 @@ impl Game {
 
     /// Sample a full position consistent with what `viewer` knows.
     pub fn determinize(&self, viewer: u8, rng: &mut Rng) -> Game {
+        self.determinize_inner(viewer, rng, true)
+    }
+
+    /// Same, but ignoring the move log (useful as an experiment baseline).
+    pub fn determinize_plain(&self, viewer: u8, rng: &mut Rng) -> Game {
+        self.determinize_inner(viewer, rng, false)
+    }
+
+    fn determinize_inner(&self, viewer: u8, rng: &mut Rng, use_history: bool) -> Game {
         let mut g = self.clone_light();
+        // A piece that arrived at a point by moving cannot be a mine or the
+        // flag: both never move. This uses the move log as a free belief
+        // update and makes the sampled positions much more realistic.
+        let mut last_arrival: [Option<u8>; MAX_NODES] = [None; MAX_NODES];
+        if use_history {
+            for h in &self.history {
+                last_arrival[h.from as usize] = Some(NOBODY);
+                last_arrival[h.to as usize] = Some(h.player);
+            }
+        }
         for p in 0..4u8 {
             if !self.seats[p as usize] || !self.alive[p as usize] {
                 continue;
@@ -529,7 +548,9 @@ impl Game {
                 let hqs: Vec<usize> = unknown
                     .iter()
                     .copied()
-                    .filter(|&i| self.b.nk[i] == NodeKind::Hq)
+                    .filter(|&i| {
+                        self.b.nk[i] == NodeKind::Hq && last_arrival[i] != Some(p)
+                    })
                     .collect();
                 if let Some(&idx) = rng.pick(&hqs) {
                     g.code[idx] = FLAG;
@@ -542,7 +563,9 @@ impl Game {
                 let cand: Vec<usize> = unknown
                     .iter()
                     .copied()
-                    .filter(|&i| self.b.local_row(i as u32) >= 5)
+                    .filter(|&i| {
+                        self.b.local_row(i as u32) >= 5 && last_arrival[i] != Some(p)
+                    })
                     .collect();
                 let idx = match rng.pick(&cand) {
                     Some(&i) => i,
@@ -555,13 +578,18 @@ impl Game {
             avail[MINE as usize] = 0;
             // Everything else at random from what is left.
             for &idx in unknown.iter() {
-                let total: u32 = (1..NUM_CODES).map(|c| avail[c] as u32).sum();
+                let only_mobile = last_arrival[idx] == Some(p);
+                let usable = |c: usize| avail[c] > 0 && !(only_mobile && (c == MINE as usize || c == FLAG as usize));
+                let total: u32 = (1..NUM_CODES).filter(|&c| usable(c)).map(|c| avail[c] as u32).sum();
                 if total == 0 {
                     break;
                 }
                 let mut pick = rng.below(total);
                 let mut chosen = 0u8;
                 for c in 1..NUM_CODES {
+                    if !usable(c) {
+                        continue;
+                    }
                     if (avail[c] as u32) > pick {
                         chosen = c as u8;
                         break;
@@ -800,6 +828,39 @@ mod tests {
         let layout = setup::random_layout(&b, 0, &mut rng);
         assert_eq!(layout.len(), 25);
         assert!(setup::validate(&b, 0, &layout).is_ok());
+    }
+
+    #[test]
+    fn determinize_uses_move_history() {
+        let b = Arc::new(Board::new(MapKind::Two));
+        let mut rng = Rng::new(21);
+        let mut g = Game::with_seats(b.clone(), Visibility::Dark, [true, false, true, false]);
+        // Give player 2 a full layout, then let one engineer walk forward.
+        for (n, c) in setup::random_layout(&b, 2, &mut rng) {
+            if c != MINE && c != FLAG {
+                g.force_place(2, n, ENG);
+            }
+        }
+        let target = g.b.node(2, 4, 1);
+        g.clear_square(target);
+        g.force_place(2, g.b.node(2, 2, 1), ARM);
+        g.turn = 2;
+        let from = g.b.node(2, 2, 1);
+        // Walk it to a mine-allowed row (row 5) so the constraint matters.
+        let step = g.b.node(2, 3, 1);
+        g.clear_square(step);
+        g.force_place(2, step, ARM);
+        g.clear_square(from);
+        g.force_place(2, from, ENG);
+        g.turn = 2;
+        let mv = g.moves_for(2).into_iter().find(|m| m.to == target).unwrap();
+        g.apply(mv);
+        assert_eq!(g.owner[target as usize], 2);
+        for _ in 0..40 {
+            let d = g.determinize(0, &mut rng);
+            assert_ne!(d.code[target as usize], MINE, "moved piece is no mine");
+            assert_ne!(d.code[target as usize], FLAG, "moved piece is no flag");
+        }
     }
 
     #[test]

@@ -112,6 +112,8 @@ pub struct PimcBot {
     pub w: Weights,
     pub depth: u32,
     pub samples: u32,
+    /// Use the move log to rule out mines and flags for pieces that moved.
+    pub use_belief: bool,
     pub rng: Rng,
 }
 
@@ -121,8 +123,16 @@ impl PimcBot {
             w,
             depth,
             samples,
+            use_belief: true,
             rng: Rng::new(seed),
         }
+    }
+
+    /// Same bot without the belief update (experiment baseline).
+    pub fn plain(seed: u64, w: Weights, depth: u32, samples: u32) -> PimcBot {
+        let mut b = PimcBot::new(seed, w, depth, samples);
+        b.use_belief = false;
+        b
     }
 }
 
@@ -140,7 +150,11 @@ impl Bot for PimcBot {
         let mut total = vec![0.0f32; moves.len()];
         let samples = self.samples.max(1);
         for _ in 0..samples {
-            let det = g.determinize(seat, &mut self.rng);
+            let det = if self.use_belief {
+                g.determinize(seat, &mut self.rng)
+            } else {
+                g.determinize_plain(seat, &mut self.rng)
+            };
             for (i, &mv) in moves.iter().enumerate() {
                 if self.depth == 1 {
                     let mut c = det.clone_light();

@@ -263,7 +263,12 @@ fn handle(mut s: TcpStream, rooms: &Rooms, web: &str) {
                 ("key", Json::str(&key)),
                 ("state", state),
             ]);
-            rooms.lock().unwrap().insert(id.clone(), room);
+            {
+                let mut global = rooms.lock().unwrap();
+                let now = now_ms();
+                global.retain(|_, r| r.created + 6 * 3600 * 1000 > now);
+                global.insert(id.clone(), room);
+            }
             json_resp(&mut s, &out);
         }
         ("GET", "/api/state") => {

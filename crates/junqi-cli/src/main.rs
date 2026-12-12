@@ -33,6 +33,7 @@ fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
         "pimc1" => Box::new(PimcBot::new(seed, w, 1, 4)),
         "pimc2" => Box::new(PimcBot::new(seed, w, 2, 4)),
         "pimc2t" => Box::new(PimcBot::new(seed, Weights::tuned(), 2, 4)),
+        "pimc2p" => Box::new(PimcBot::plain(seed, w, 2, 4)),
         "pimc3" => Box::new(PimcBot::new(seed, w, 3, 2)),
         "pimc3t" => Box::new(PimcBot::new(seed, Weights::tuned(), 3, 2)),
         other => panic!("unknown bot {}", other),
