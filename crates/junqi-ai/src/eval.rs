@@ -178,6 +178,64 @@ fn neighbours(g: &Game) -> [u8; MAX_NODES] {
     near
 }
 
+/// How dangerous the enemy pieces that can actually reach `i` are.
+/// 0 = nobody can take it, 1 = an enemy can win the fight, 0.5 = a bomb trades.
+/// Unlike a plain "enemy nearby" test this never punishes a 司令 for standing
+/// next to an 工兵 — the old version did, which is why the risk term tested
+/// as harmful. Mines and flags are skipped here (flag defence is separate).
+fn real_threats(g: &Game) -> [f32; MAX_NODES] {
+    let mut out = [0.0f32; MAX_NODES];
+    for i in 0..g.b.n {
+        let c = g.code[i];
+        if c == EMPTY || c == MINE || c == FLAG || g.b.nk[i] == NodeKind::Camp {
+            continue;
+        }
+        let team = g.teams[g.owner[i] as usize];
+        let mut worst = 0.0f32;
+        let mut consider = |e: u8, eo: u8| {
+            if g.teams[eo as usize] == team {
+                return;
+            }
+            if !is_mobile(e) && e != BOMB {
+                return; // mines and flags cannot chase a piece
+            }
+            let w = match fight(e, c) {
+                Fight::AttackerWins => 1.0,
+                Fight::BothDie => 0.5,
+                _ => 0.0,
+            };
+            if w > worst {
+                worst = w;
+            }
+        };
+        for &nb in &g.b.road[i] {
+            let j = nb as usize;
+            if g.code[j] != EMPTY {
+                consider(g.code[j], g.owner[j]);
+            }
+        }
+        for &(li, pos) in &g.b.lines_of[i] {
+            let line = &g.b.lines[li as usize];
+            for k in (0..pos as usize).rev() {
+                let j = line[k] as usize;
+                if g.code[j] != EMPTY {
+                    consider(g.code[j], g.owner[j]);
+                    break;
+                }
+            }
+            for k in (pos as usize + 1)..line.len() {
+                let j = line[k] as usize;
+                if g.code[j] != EMPTY {
+                    consider(g.code[j], g.owner[j]);
+                    break;
+                }
+            }
+        }
+        out[i] = worst;
+    }
+    out
+}
+
 /// The four parts of the score. `eval` is their sum; keeping them apart is
 /// what lets the engine explain a move.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -208,6 +266,11 @@ pub fn terms(g: &Game, team: u8, w: &Weights) -> Terms {
     let mut out = Terms::default();
     let near = if w.hanging > 0.0 || w.flag_danger > 0.0 {
         Some(neighbours(g))
+    } else {
+        None
+    };
+    let threats = if w.hanging > 0.0 {
+        Some(real_threats(g))
     } else {
         None
     };
@@ -254,8 +317,11 @@ pub fn terms(g: &Game, team: u8, w: &Weights) -> Terms {
                     }
                 }
                 if enemy {
-                    let scale = if friend { 0.25 } else { 0.8 };
-                    risk -= w.hanging * w.mat[c as usize] * scale;
+                    let danger = threats.map(|t| t[i]).unwrap_or(0.0);
+                    if danger > 0.0 {
+                        let scale = if friend { 0.25 } else { 0.8 };
+                        risk -= w.hanging * w.mat[c as usize] * danger * scale;
+                    }
                 }
             }
         }
