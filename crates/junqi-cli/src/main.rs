@@ -62,6 +62,39 @@ fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
             w2.hanging = 0.12;
             Box::new(PimcBot::new(seed, w2, 2, 4))
         }
+        "pimc2e" => {
+            let mut w2 = w;
+            w2.eng = 25.0;
+            Box::new(PimcBot::new(seed, w2, 2, 4))
+        }
+        "pimc2bb" => {
+            let mut w2 = w;
+            w2.bomb_big = 15.0;
+            Box::new(PimcBot::new(seed, w2, 2, 4))
+        }
+        "pimc2cs" => {
+            let mut w2 = w;
+            w2.cic_safe = 40.0;
+            Box::new(PimcBot::new(seed, w2, 2, 4))
+        }
+        "pimc2ml" => {
+            let mut w2 = w;
+            w2.mine_lock = 30.0;
+            Box::new(PimcBot::new(seed, w2, 2, 4))
+        }
+        "pimc2dyn" => {
+            let mut w2 = w;
+            w2.eng = 15.0;
+            w2.bomb_big = 10.0;
+            w2.cic_safe = 25.0;
+            w2.mine_lock = 20.0;
+            Box::new(PimcBot::new(seed, w2, 2, 4))
+        }
+        "pimc2dp" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.deaths = true;
+            Box::new(b)
+        }
         "pimc2nb" => {
             let mut b = PimcBot::new(seed, w, 2, 4);
             b.bounds = false;

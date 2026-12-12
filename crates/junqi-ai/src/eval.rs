@@ -21,8 +21,14 @@ pub struct Weights {
     pub hanging: f32,
     /// Penalty when an enemy stands next to a flag.
     pub flag_danger: f32,
-    /// Extra value for every enemy mine still on the board.
+    /// Extra value for an engineer per enemy mine it can clear.
     pub eng: f32,
+    /// Extra value for a bomb per enemy high-rank piece it can trade for.
+    pub bomb_big: f32,
+    /// Extra value for 司令 once the enemy has no bomb left to kill it.
+    pub cic_safe: f32,
+    /// Extra value for a mine once the enemy can no longer clear mines.
+    pub mine_lock: f32,
 }
 
 impl Default for Weights {
@@ -39,6 +45,9 @@ impl Default for Weights {
             hanging: 0.0,
             flag_danger: 0.0,
             eng: 0.0,
+            bomb_big: 0.0,
+            cic_safe: 0.0,
+            mine_lock: 0.0,
         }
     }
 }
@@ -67,7 +76,7 @@ impl Weights {
     }
 
     /// Named knobs that hill climbing is allowed to change.
-    pub const KNOBS: usize = 17;
+    pub const KNOBS: usize = 20;
 
     pub fn knob(&self, i: usize) -> f32 {
         match i {
@@ -87,7 +96,10 @@ impl Weights {
             13 => self.hq_guard,
             14 => self.hanging,
             15 => self.flag_danger,
-            _ => self.eng,
+            16 => self.eng,
+            17 => self.bomb_big,
+            18 => self.cic_safe,
+            _ => self.mine_lock,
         }
     }
 
@@ -110,7 +122,10 @@ impl Weights {
             13 => self.hq_guard = v,
             14 => self.hanging = v,
             15 => self.flag_danger = v,
-            _ => self.eng = v,
+            16 => self.eng = v,
+            17 => self.bomb_big = v,
+            18 => self.cic_safe = v,
+            _ => self.mine_lock = v,
         }
     }
 }
@@ -274,11 +289,16 @@ pub fn terms(g: &Game, team: u8, w: &Weights) -> Terms {
     } else {
         None
     };
-    let mut enemy_mines = [0.0f32; 2];
-    if w.eng > 0.0 {
+    // Piece counts per team, for value that depends on the phase of the game.
+    // A 工兵 is worth little once the mines are gone; a 炸弹 is worth little
+    // once the big pieces are gone; a 地雷 is unbeatable once nobody can clear
+    // it. Static values get all of these wrong in the endgame.
+    let mut cnt = [[0u32; NUM_CODES]; 2];
+    if w.eng > 0.0 || w.bomb_big > 0.0 || w.cic_safe > 0.0 || w.mine_lock > 0.0 {
         for i in 0..g.b.n {
-            if g.code[i] == MINE && g.owner[i] != NOBODY {
-                enemy_mines[g.teams[g.owner[i] as usize] as usize] += 1.0;
+            let c = g.code[i];
+            if c != EMPTY && g.owner[i] != NOBODY {
+                cnt[g.teams[g.owner[i] as usize] as usize][c as usize] += 1;
             }
         }
     }
@@ -301,8 +321,19 @@ pub fn terms(g: &Game, team: u8, w: &Weights) -> Terms {
             if g.b.nk[i as usize] == NodeKind::Camp {
                 pos += w.camp;
             }
+            let et = 1 - mine_team as usize;
             if c == ENG && w.eng > 0.0 {
-                pos += w.eng * enemy_mines[1 - mine_team as usize];
+                pos += w.eng * cnt[et][MINE as usize] as f32;
+            }
+            if c == BOMB && w.bomb_big > 0.0 {
+                let big = cnt[et][CIC as usize]
+                    + cnt[et][ARM as usize]
+                    + cnt[et][DIV as usize]
+                    + cnt[et][BRG as usize];
+                pos += w.bomb_big * big as f32;
+            }
+            if c == CIC && w.cic_safe > 0.0 && cnt[et][BOMB as usize] == 0 {
+                pos += w.cic_safe;
             }
             if let Some(near) = &near {
                 let mut friend = false;
@@ -327,6 +358,12 @@ pub fn terms(g: &Game, team: u8, w: &Weights) -> Terms {
         }
         if g.b.home[i as usize] < 0 {
             pos += w.center;
+        }
+        if c == MINE && w.mine_lock > 0.0 {
+            let et = 1 - mine_team as usize;
+            if cnt[et][ENG as usize] == 0 && cnt[et][BOMB as usize] == 0 {
+                pos += w.mine_lock;
+            }
         }
         out.material += sign * w.mat[c as usize];
         out.position += sign * pos;

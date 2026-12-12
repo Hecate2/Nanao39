@@ -121,6 +121,8 @@ pub struct PimcBot {
     pub defensive_layout: bool,
     /// Use fight results to bound the rank of enemy survivors.
     pub bounds: bool,
+    /// Remove pieces known to have died from the enemy sampling pool.
+    pub deaths: bool,
     pub rng: Rng,
 }
 
@@ -134,6 +136,7 @@ impl PimcBot {
             fixed_layout: false,
             defensive_layout: false,
             bounds: true,
+            deaths: false,
             rng: Rng::new(seed),
         }
     }
@@ -153,7 +156,11 @@ impl Bot for PimcBot {
         let mut total = vec![0.0f32; moves.len()];
         let samples = self.samples.max(1);
         for _ in 0..samples {
-            let det = g.determinize_with(seat, &mut self.rng, self.bounds);
+            let det = if self.deaths && g.nplayers() == 2 {
+                g.determinize_deaths(seat, &mut self.rng)
+            } else {
+                g.determinize_with(seat, &mut self.rng, self.bounds)
+            };
             for (i, &mv) in moves.iter().enumerate() {
                 let mut c = det.clone_light();
                 c.turn = seat;

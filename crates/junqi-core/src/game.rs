@@ -623,9 +623,97 @@ impl Game {
         lo[node as usize]
     }
 
+    /// Possible codes of each enemy piece that died in a fight, from
+    /// `viewer`'s information only. We use our own piece codes (which we know)
+    /// plus the public result — never the hidden code of an enemy piece.
+    /// In a four-player game we cannot tell which enemy lost a piece, so this
+    /// is only sound for a two-sided game.
+    fn death_hints(&self, viewer: u8) -> Vec<[u8; NUM_CODES]> {
+        let my_team = self.teams[viewer as usize];
+        let mut out = Vec::new();
+        let mask = |cs: &[u8]| {
+            let mut a = [0u8; NUM_CODES];
+            for &c in cs {
+                if (c as usize) < NUM_CODES {
+                    a[c as usize] = 1;
+                }
+            }
+            a
+        };
+        let mobile_upto = |r: u8| -> Vec<u8> {
+            (ENG..=CIC).filter(|&c| rank(c) <= r).collect()
+        };
+        for h in &self.history {
+            if self.teams[h.player as usize] == my_team {
+                // Our attack: h.att is ours and known, their defender died.
+                match h.fight {
+                    Fight::AttackerWins => {
+                        if h.att == ENG {
+                            out.push(mask(&[ENG, MINE])); // cleared a mine or ate a 工兵
+                        } else {
+                            out.push(mask(&mobile_upto(rank(h.att).saturating_sub(1))));
+                        }
+                    }
+                    Fight::BothDie => {
+                        if h.att == BOMB {
+                            out.push(mask(&mobile_upto(9)));
+                        } else {
+                            let mut cs: Vec<u8> = (ENG..=CIC)
+                                .filter(|&c| rank(c) == rank(h.att))
+                                .collect();
+                            cs.push(BOMB);
+                            out.push(mask(&cs));
+                        }
+                    }
+                    Fight::FlagTaken => out.push(mask(&[FLAG])),
+                    _ => {}
+                }
+            } else {
+                // Their attack: h.def was ours and known, their attacker died.
+                match h.fight {
+                    Fight::DefenderWins if h.def == MINE => {
+                        // An engineer would have cleared our mine instead.
+                        let mut cs: Vec<u8> = (PLT..=CIC).collect();
+                        cs.push(BOMB);
+                        out.push(mask(&cs));
+                    }
+                    Fight::DefenderWins if h.def == BOMB => out.push(mask(&mobile_upto(9))),
+                    Fight::DefenderWins => {
+                        let mut cs = mobile_upto(rank(h.def).saturating_sub(1));
+                        cs.push(BOMB);
+                        out.push(mask(&cs));
+                    }
+                    Fight::BothDie if h.def == MINE => {
+                        out.push(mask(&[BOMB])); // only a bomb trades with a mine
+                    }
+                    Fight::BothDie if h.def == BOMB => out.push(mask(&mobile_upto(9))),
+                    Fight::BothDie => {
+                        let mut cs: Vec<u8> = (ENG..=CIC)
+                            .filter(|&c| rank(c) == rank(h.def))
+                            .collect();
+                        cs.push(BOMB);
+                        out.push(mask(&cs));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
+
     /// Sample a position. With `bounds` set, the move log is also used to
     /// narrow the rank of enemy pieces that survived a fight.
     pub fn determinize_with(&self, viewer: u8, rng: &mut Rng, bounds: bool) -> Game {
+        self.determinize_opt(viewer, rng, bounds, false)
+    }
+
+    /// As `determinize`, but also remove pieces known to have died from the
+    /// sampling pool using the public fight log.
+    pub fn determinize_deaths(&self, viewer: u8, rng: &mut Rng) -> Game {
+        self.determinize_opt(viewer, rng, true, true)
+    }
+
+    fn determinize_opt(&self, viewer: u8, rng: &mut Rng, bounds: bool, deaths: bool) -> Game {
         let mut g = self.clone_light();
         let (lo, no_mine, no_bomb) = self.beliefs(viewer, bounds);
         // A piece that arrived at a point by moving cannot be a mine or the
@@ -636,6 +724,11 @@ impl Game {
             last_arrival[h.from as usize] = Some(NOBODY);
             last_arrival[h.to as usize] = Some(h.player);
         }
+        let hints = if deaths && self.nplayers() == 2 {
+            Some(self.death_hints(viewer))
+        } else {
+            None
+        };
         for p in 0..4u8 {
             if !self.seats[p as usize] || !self.alive[p as usize] {
                 continue;
@@ -654,6 +747,34 @@ impl Game {
                     avail[v as usize] = avail[v as usize].saturating_sub(1);
                 } else {
                     unknown.push(i);
+                }
+            }
+            // Remove pieces known to have died. Only do this for the enemy
+            // seat: our own deaths are already reflected in a shorter piece
+            // list and visible codes.
+            let is_enemy = self.teams[p as usize] != self.teams[viewer as usize];
+            if is_enemy {
+                if let Some(hs) = &hints {
+                    for hint in hs {
+                        let total: u32 = (1..NUM_CODES)
+                            .filter(|&c| hint[c] > 0 && avail[c] > 0)
+                            .map(|c| avail[c] as u32)
+                            .sum();
+                        if total == 0 {
+                            continue;
+                        }
+                        let mut pick = rng.below(total);
+                        for c in 1..NUM_CODES {
+                            if hint[c] == 0 || avail[c] == 0 {
+                                continue;
+                            }
+                            if (avail[c] as u32) > pick {
+                                avail[c] -= 1;
+                                break;
+                            }
+                            pick -= avail[c] as u32;
+                        }
+                    }
                 }
             }
             if unknown.is_empty() {
@@ -1104,6 +1225,41 @@ mod tests {
             let d = g.determinize(0, &mut rng);
             assert_ne!(d.code[target as usize], MINE, "moved piece is no mine");
             assert_ne!(d.code[target as usize], FLAG, "moved piece is no flag");
+        }
+    }
+
+    #[test]
+    fn death_aware_sampling_removes_a_known_dead_engineer() {
+        // Our 排长 ate an enemy piece. A 排长 can only beat a 工兵, so we know
+        // one of the three enemy 工兵 died even though we never saw its face.
+        let mut g = game_with(MapKind::Two, Visibility::Dark, [true, false, true, false]);
+        let ours = g.b.node(2, 5, 1);
+        let victim = g.b.node(2, 4, 1);
+        g.force_place(0, ours, PLT);
+        g.force_place(2, victim, ENG);
+        g.turn = 0;
+        let mv = g
+            .moves_for(0)
+            .into_iter()
+            .find(|m| m.from == ours && m.to == victim)
+            .unwrap();
+        assert_eq!(g.apply(mv).fight, Fight::AttackerWins);
+        // Our 排长 can only have eaten a 工兵, so the hint must say exactly
+        // that — without reading the dead piece's real code.
+        let hints = g.death_hints(0);
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0][ENG as usize], 1);
+        assert_eq!(hints[0][PLT as usize], 0);
+        assert_eq!(hints[0][BOMB as usize], 0);
+        // With three hidden enemy pieces left, at most two can be 工兵.
+        g.force_place(2, g.b.node(2, 3, 1), ENG);
+        g.force_place(2, g.b.node(2, 3, 2), ENG);
+        g.force_place(2, g.b.node(2, 3, 3), PLT);
+        let mut rng = Rng::new(9);
+        for _ in 0..200 {
+            let d = g.determinize_deaths(0, &mut rng);
+            let n = (0..d.b.n).filter(|&i| d.owner[i] == 2 && d.code[i] == ENG).count();
+            assert!(n <= 2, "death-aware pool gave {} 工兵", n);
         }
     }
 
