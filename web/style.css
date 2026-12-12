@@ -59,7 +59,7 @@ main {
   overflow: auto;
 }
 
-#board { width: 100%; max-height: calc(100vh - 150px); height: auto; display: block; touch-action: manipulation; margin: 0 auto; }
+#board { display: block; touch-action: manipulation; margin: 0 auto; max-width: 100%; }
 
 .hint {
   font-size: 13px;

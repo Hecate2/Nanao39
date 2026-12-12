@@ -88,6 +88,26 @@ pub fn quick_value(code: u8) -> f32 {
     }
 }
 
+/// How far a piece has pushed forward: 0 at its own back line, about 6 at
+/// its front line, more when it stands in the opposing half.
+pub fn progress(g: &Game, owner: u8, node: usize) -> f32 {
+    if g.b.nk[node] == NodeKind::Camp {
+        return 0.0;
+    }
+    let h = g.b.home[node];
+    if h < 0 {
+        return 5.5;
+    }
+    let row = g.b.local_row(node as u32) as f32;
+    if h as u8 == owner {
+        6.0 - row
+    } else if g.teams[h as usize] == g.teams[owner as usize] {
+        2.0
+    } else {
+        6.0 + (6.0 - row) * 0.5
+    }
+}
+
 /// Score of a position for one team (zero sum between the two teams).
 pub fn eval(g: &Game, team: u8, w: &Weights) -> f32 {
     let mut s = 0.0;
@@ -99,8 +119,7 @@ pub fn eval(g: &Game, team: u8, w: &Weights) -> f32 {
         let own = g.teams[g.owner[i] as usize] == team;
         let mut v = w.mat[c as usize];
         if c != MINE && c != FLAG {
-            let r = g.b.local_row(i as u32) as f32;
-            v += w.advance * (6.0 - r);
+            v += w.advance * progress(g, g.owner[i], i);
             if g.b.on_rail(i as u32) {
                 v += w.rail;
             }

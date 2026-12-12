@@ -1,3 +1,5 @@
+mod adapter;
+
 use std::sync::Arc;
 
 use junqi_ai::*;
@@ -42,11 +44,13 @@ fn main() {
         "bench" => bench(&args),
         "train" => train(&args),
         "play" => play(&args),
+        "adapter" => adapter::run(),
         _ => {
             println!("junqi commands:");
             println!("  bench  [--games N] [--map two|four]");
             println!("  train  [--rounds N] [--games N] [--depth D] [--samples S] [--map two|four]");
             println!("  play   [--map two|four] [--vis dark|all] [--seat 0|2] [--bot pimc2]");
+            println!("  adapter   JSON line protocol on stdin/stdout (see docs/ADAPTER.md)");
         }
     }
 }

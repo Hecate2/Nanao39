@@ -160,8 +160,11 @@ function drawBoard() {
 
   const svg = $("board");
   svg.setAttribute("viewBox", `0 0 ${g.W} ${g.H}`);
-  svg.removeAttribute("width");
-  svg.removeAttribute("height");
+  const availW = Math.max(320, (svg.parentElement ? svg.parentElement.clientWidth : 900) - 18);
+  const availH = Math.max(360, window.innerHeight - 170);
+  const scale = Math.min(availW / g.W, availH / g.H);
+  svg.setAttribute("width", String(Math.round(g.W * scale)));
+  svg.setAttribute("height", String(Math.round(g.H * scale)));
   svg.innerHTML = out;
 }
 
@@ -427,6 +430,7 @@ async function createRoom() {
     S.swapIdx = null;
     S.state = res.state;
     localStorage.setItem("junqi.room", JSON.stringify({ room: S.room, key: S.key, seat: S.seat, viewer: S.viewer }));
+    window.scrollTo(0, 0);
     if (!S.board || S.board.map !== S.state.map) {
       S.board = await api(`/api/board?map=${S.state.map}`);
       S.geom = buildGeom(S.board);
@@ -514,6 +518,12 @@ $("btnAdvice").onclick = async () => {
     $("advice").textContent = e.message;
   }
 };
+
+let resizeTimer = null;
+window.addEventListener("resize", () => {
+  if (resizeTimer) clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => renderSafe(), 150);
+});
 
 (async function boot() {
   const saved = localStorage.getItem("junqi.room");

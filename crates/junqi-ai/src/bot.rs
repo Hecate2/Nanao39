@@ -5,6 +5,20 @@ use junqi_core::*;
 use crate::eval::{eval, Weights};
 use crate::search::search;
 
+/// Small penalty for undoing the seat's own previous move. Without it the
+/// bots happily shuffle one piece and games end in draws.
+pub fn shuffle_penalty(g: &Game, seat: u8, mv: Mv) -> f32 {
+    for e in g.history.iter().rev() {
+        if e.player == seat {
+            if e.from == mv.to && e.to == mv.from {
+                return 8.0;
+            }
+            break;
+        }
+    }
+    0.0
+}
+
 pub trait Bot: Send {
     fn name(&self) -> String;
 
@@ -71,7 +85,7 @@ impl Bot for GreedyBot {
             let mut c = det.clone_light();
             c.turn = seat;
             c.apply(mv);
-            let v = eval(&c, team, &self.w);
+            let v = eval(&c, team, &self.w) - shuffle_penalty(g, seat, mv);
             if v > bv + 0.01 {
                 bv = v;
                 best.clear();
@@ -142,6 +156,7 @@ impl Bot for PimcBot {
                         &self.w,
                     );
                 }
+                total[i] -= shuffle_penalty(g, seat, mv);
             }
         }
         let mut bi = 0;
