@@ -753,6 +753,22 @@ impl Game {
         deaths: bool,
         turns: bool,
     ) -> Game {
+        self.determinize_biased(viewer, rng, bounds, deaths, turns, None)
+    }
+
+    /// As `determinize_full` with an optional multiplicative prior over
+    /// (node, code). `prior[node * NUM_CODES + code]` biases how likely each
+    /// hidden code is at each square; 1.0 means "no opinion". The core knows
+    /// nothing about where the prior came from (e.g. a learned model).
+    pub fn determinize_biased(
+        &self,
+        viewer: u8,
+        rng: &mut Rng,
+        bounds: bool,
+        deaths: bool,
+        turns: bool,
+        prior: Option<&[f32]>,
+    ) -> Game {
         let mut g = self.clone_light();
         let (lo, no_mine, no_bomb) = self.beliefs(viewer, bounds);
         let eng_flag = self.engineer_flags(viewer, bounds && turns);
@@ -881,21 +897,32 @@ impl Game {
                         && !(no_bomb[idx] && c == BOMB as usize)
                         && !(eng_flag[idx] && c != ENG as usize)
                 };
-                let total: u32 = (1..NUM_CODES).filter(|&c| usable(c)).map(|c| avail[c] as u32).sum();
-                if total == 0 {
+                let weight = |c: usize| -> f32 {
+                    let mut w = avail[c] as f32;
+                    if let Some(pr) = prior {
+                        let q = pr[idx * NUM_CODES + c];
+                        if q > 0.0 {
+                            w *= q;
+                        }
+                    }
+                    w
+                };
+                let total: f32 = (1..NUM_CODES).filter(|&c| usable(c)).map(weight).sum();
+                if total <= 0.0 {
                     break;
                 }
-                let mut pick = rng.below(total);
+                let mut pick = (rng.next_u64() as f32 / u64::MAX as f32) * total;
                 let mut chosen = 0u8;
                 for c in 1..NUM_CODES {
                     if !usable(c) {
                         continue;
                     }
-                    if (avail[c] as u32) > pick {
+                    let w = weight(c);
+                    if w > pick {
                         chosen = c as u8;
                         break;
                     }
-                    pick -= avail[c] as u32;
+                    pick -= w;
                 }
                 if chosen != 0 {
                     g.code[idx] = chosen;

@@ -1,7 +1,10 @@
 //! Bots: random, greedy, sampled search (PIMC) and a Monte-Carlo baseline.
 
+use std::sync::Arc;
+
 use junqi_core::*;
 
+use crate::belief::{features, BeliefModel};
 use crate::eval::{eval, Weights};
 use crate::search::search;
 
@@ -137,6 +140,14 @@ pub struct PimcBot {
     pub deaths: bool,
     /// Infer hidden engineers from railway turns in the move log.
     pub turns: bool,
+    /// Optional learned prior over hidden piece identities.
+    pub model: Option<Arc<BeliefModel>>,
+    /// Strength of the learned prior (0 = ignore it).
+    pub belief_lr: f32,
+    /// Only apply the prior when the model's top probability exceeds this.
+    /// Filters out weak/noisy predictions, keeping strong reads (a railway
+    /// turn, an unmoved back-line piece) that experts actually rely on.
+    pub belief_conf: f32,
     /// How many opening layouts to sample before keeping the best.
     pub layout_tries: u32,
     pub rng: Rng,
@@ -155,9 +166,50 @@ impl PimcBot {
             bounds: true,
             deaths: true,
             turns: true,
+            model: None,
+            belief_lr: 1.0,
+            belief_conf: 0.0,
             layout_tries: 5,
             rng: Rng::new(seed),
         }
+    }
+}
+
+impl PimcBot {
+    /// Build a multiplicative prior over (node, code) from the learned model.
+    /// For each hidden enemy node, features describe how that piece behaved;
+    /// the model posterior becomes a weight, flattened by `belief_lr` and
+    /// blended toward 1.0 so it biases rather than dictates the sample.
+    fn prior_table(&self, g: &Game, viewer: u8) -> Option<Vec<f32>> {
+        let model = self.model.as_ref()?;
+        if !model.trained || self.belief_lr <= 0.0 {
+            return None;
+        }
+        let mut table = vec![1.0f32; g.b.n * NUM_CODES];
+        let avail_all = [1u8; NUM_CODES];
+        for i in 0..g.b.n {
+            if g.owner[i] == NOBODY || g.owner[i] == viewer {
+                continue;
+            }
+            if g.teams[g.owner[i] as usize] == g.teams[viewer as usize] {
+                continue;
+            }
+            if g.visible(viewer, i) != EMPTY {
+                continue;
+            }
+            let f = features(g, g.owner[i], i as u32);
+            let p = model.posterior(&f, &avail_all);
+            let top = (1..NUM_CODES).map(|c| p[c]).fold(0.0f32, f32::max);
+            if top < self.belief_conf {
+                continue; // too unsure: keep the uniform prior
+            }
+            for c in 1..NUM_CODES {
+                // posterior is a probability; scale up to a usable multiplier
+                let w = 1.0 + self.belief_lr * (p[c] * 12.0 - 1.0);
+                table[i * NUM_CODES + c] = w.max(0.05);
+            }
+        }
+        Some(table)
     }
 }
 
@@ -179,12 +231,14 @@ impl Bot for PimcBot {
         let mut ranks = vec![0.0f32; n];
         let mut order: Vec<usize> = (0..n).collect();
         for _ in 0..samples {
-            let det = g.determinize_full(
+            let prior = self.prior_table(g, seat);
+            let det = g.determinize_biased(
                 seat,
                 &mut self.rng,
                 self.bounds,
                 self.deaths && g.nplayers() == 2,
                 self.turns,
+                prior.as_deref(),
             );
             let mut scores = vec![0.0f32; n];
             for (i, &mv) in moves.iter().enumerate() {

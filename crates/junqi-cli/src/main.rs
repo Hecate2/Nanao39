@@ -24,6 +24,19 @@ fn num<T: std::str::FromStr>(args: &[String], key: &str, default: T) -> T {
     arg(args, key, "").parse().unwrap_or(default)
 }
 
+fn model_bot(seed: u64, strength: f32, conf: f32, depth: u32, samples: u32) -> Box<dyn Bot> {
+    let w = Weights::default();
+    let mut b = PimcBot::new(seed, w, depth, samples);
+    if let Ok(text) = std::fs::read_to_string("models/belief-default.txt") {
+        if let Some(m) = BeliefModel::load(&text) {
+            b.model = Some(std::sync::Arc::new(m));
+            b.belief_lr = strength;
+            b.belief_conf = conf;
+        }
+    }
+    Box::new(b)
+}
+
 fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
     let w = Weights::default();
     match kind {
@@ -136,6 +149,11 @@ fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
             b.layout_tries = 20;
             Box::new(b)
         }
+        "pimc2b" => model_bot(seed, 1.0, 0.0, 2, 4),
+        "pimc2b05" => model_bot(seed, 0.5, 0.0, 2, 4),
+        "pimc2b2" => model_bot(seed, 2.0, 0.0, 2, 4),
+        "pimc2bc" => model_bot(seed, 0.8, 0.35, 2, 4), // confidence-gated
+        "pimc2bc2" => model_bot(seed, 1.2, 0.30, 2, 4),
         "pimc2nt" => {
             let mut b = PimcBot::new(seed, w, 2, 4);
             b.turns = false;
@@ -170,6 +188,7 @@ fn main() {
         "team" => team_match(&args),
         "train" => train(&args),
         "tune" => tune(&args),
+        "learn" => learn(&args),
         "why" => why(&args),
         "play" => play(&args),
         "adapter" => adapter::run(),
@@ -180,6 +199,7 @@ fn main() {
             println!("  team   --a BOT --b BOT [--games N] [--vis dark|all]   (four players, two teams)");
             println!("  train  [--rounds N] [--games N] [--depth D] [--samples S] [--map two|four]");
             println!("  tune   [--iters N] [--games N] [--depth D] [--samples S] [--map two|four]");
+            println!("  learn  [--games N] [--epochs N] [--lr X] [--map two|four]  (train hidden-piece beliefs)");
             println!("  why    [--games N] [--bot BOT] [--map two|four]   (describe what the engine does)");
             println!("  play   [--map two|four] [--vis dark|all] [--seat 0|2] [--bot pimc2]");
             println!("  adapter   JSON line protocol on stdin/stdout (see docs/ADAPTER.md)");
@@ -289,6 +309,77 @@ fn team_match(args: &[String]) {
         dr,
         ms / games.max(1) as f64
     );
+}
+
+/// Train the hidden-piece belief model from self-play and print its accuracy.
+fn learn(args: &[String]) {
+    let cfg = LearnCfg {
+        games: num(args, "--games", 200),
+        epochs: num(args, "--epochs", 60),
+        lr: num(args, "--lr", 0.3f32),
+        depth: num(args, "--depth", 1u32),
+        samples: num(args, "--samples", 2u32),
+        seed: num(args, "--seed", 12345u64),
+        map: MapKind::parse(&arg(args, "--map", "two")).expect("bad map"),
+        max_ply: 400,
+    };
+    println!(
+        "learn map={} games={} epochs={} lr={} depth={} samples={}",
+        cfg.map.name(), cfg.games, cfg.epochs, cfg.lr, cfg.depth, cfg.samples
+    );
+    let (model, samples) = learn_belief(&cfg, |log| {
+        if log.epoch == 0 {
+            println!("  played {:>4} games, {:>6} labeled samples", log.game, log.samples);
+        } else {
+            println!(
+                "  epoch {:>3}  loss {:.4}  acc {:.3}",
+                log.epoch, log.loss, log.accuracy
+            );
+        }
+    });
+    // Baseline: always guess the most frequent surviving code.
+    let mut counts = [0u32; NUM_CODES];
+    for s in &samples {
+        counts[s.label as usize] += 1;
+    }
+    let majority = (1..NUM_CODES).max_by_key(|&c| counts[c]).unwrap_or(0);
+    let base_acc = if samples.is_empty() {
+        0.0
+    } else {
+        counts[majority] as f32 / samples.len() as f32
+    };
+    println!(
+        "done: {} samples, {} weights, final accuracy {:.3}, majority({}) {:.3}, trained={}",
+        samples.len(),
+        model.w.len(),
+        accuracy_of(&model, &samples),
+        NAMES[majority],
+        base_acc,
+        model.trained
+    );
+    let path = arg(args, "--out", "belief.txt");
+    if std::fs::write(&path, model.save()).is_ok() {
+        println!("saved model to {}", path);
+    }
+}
+
+/// Recompute top-1 accuracy from a fresh posterior with uniform availability.
+fn accuracy_of(model: &BeliefModel, samples: &[junqi_ai::belief::Sample]) -> f32 {
+    let avail = [1u8; NUM_CODES];
+    let mut ok = 0usize;
+    for s in samples {
+        let p = model.posterior(&s.f, &avail);
+        let mut best = 0usize;
+        for c in 1..NUM_CODES {
+            if p[c] > p[best] {
+                best = c;
+            }
+        }
+        if best == s.label as usize {
+            ok += 1;
+        }
+    }
+    if samples.is_empty() { 0.0 } else { ok as f32 / samples.len() as f32 }
 }
 
 /// Play a few games and describe what the engine does, move by move.
