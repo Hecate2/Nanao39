@@ -1,5 +1,6 @@
 //! Game state, move generation, combat resolution and hidden information.
 
+use std::mem::MaybeUninit;
 use std::sync::Arc;
 
 use crate::bits::Bits;
@@ -77,6 +78,115 @@ pub struct Mv {
 impl Mv {
     pub fn new(from: u32, to: u32) -> Mv {
         Mv { from, to }
+    }
+}
+
+/// Upper bound on the legal moves of one seat. The four-country board has 129
+/// nodes; an engineer that reached the shared railway can touch most of them,
+/// but a whole army cannot.
+pub const MAX_MOVES: usize = 384;
+
+/// Move buffer that lives on the stack. The search visits hundreds of thousands
+/// of nodes and allocating a `Vec` in each of them showed up as malloc traffic
+/// in a profile (see docs/AI.md).
+///
+/// The array is *uninitialised* on purpose: writing `[Mv; 384]` zeroed 3 KB per
+/// node, which the same profile caught as `memset`. Only the first `n` entries
+/// are ever read.
+pub struct MoveList {
+    mv: [MaybeUninit<Mv>; MAX_MOVES],
+    pub n: usize,
+    /// Generation stops as soon as `n` reaches `limit`. `has_move` sets it to 1:
+    /// it only needs to know whether *a* move exists, and `end_turn` runs on
+    /// every applied move, i.e. twice per search node.
+    limit: usize,
+}
+
+impl Default for MoveList {
+    fn default() -> MoveList {
+        MoveList::new()
+    }
+}
+
+impl MoveList {
+    pub fn new() -> MoveList {
+        MoveList {
+            mv: [MaybeUninit::uninit(); MAX_MOVES],
+            n: 0,
+            limit: MAX_MOVES,
+        }
+    }
+
+    /// Stop generating after `limit` moves.
+    pub fn with_limit(limit: usize) -> MoveList {
+        let mut l = MoveList::new();
+        l.limit = limit.min(MAX_MOVES);
+        l
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.n = 0;
+    }
+
+    /// Push a move. Returns false when the caller's limit is reached, in which
+    /// case generation must stop.
+    #[inline]
+    pub fn push(&mut self, m: Mv) -> bool {
+        assert!(self.n < MAX_MOVES, "MoveList overflow");
+        self.mv[self.n] = MaybeUninit::new(m);
+        self.n += 1;
+        self.n < self.limit
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.n
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+
+    #[inline]
+    pub fn get(&self, i: usize) -> Mv {
+        debug_assert!(i < self.n);
+        // SAFETY: only the first `n` entries are written; `Mv` is `Copy` and
+        // every bit pattern is a valid `Mv`.
+        unsafe { *self.mv[i].assume_init_ref() }
+    }
+
+    #[inline]
+    pub fn set(&mut self, i: usize, m: Mv) {
+        debug_assert!(i < self.n);
+        self.mv[i] = MaybeUninit::new(m);
+    }
+
+    #[inline]
+    pub fn swap(&mut self, i: usize, j: usize) {
+        debug_assert!(i < self.n && j < self.n);
+        self.mv.swap(i, j);
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[Mv] {
+        // SAFETY: the first `n` entries are initialised, and `Mv` has no
+        // invalid bit patterns.
+        unsafe { std::slice::from_raw_parts(self.mv.as_ptr() as *const Mv, self.n) }
+    }
+
+    /// Drop every move that does not capture.
+    pub fn retain_captures(&mut self, g: &Game) {
+        let mut k = 0;
+        for i in 0..self.n {
+            let m = self.get(i);
+            if g.code[m.to as usize] != EMPTY {
+                self.set(k, m);
+                k += 1;
+            }
+        }
+        self.n = k;
     }
 }
 
@@ -233,12 +343,14 @@ impl Game {
 
     /// All legal moves for the player to move.
     pub fn legal_moves(&self) -> Vec<Mv> {
-        let mut v = Vec::with_capacity(96);
-        self.gen_moves(&mut v);
-        v
+        let mut list = MoveList::new();
+        self.gen_into(&mut list);
+        list.as_slice().to_vec()
     }
 
-    pub fn gen_moves(&self, out: &mut Vec<Mv>) {
+    /// Fill `out` with the legal moves of the player to move. Allocation free:
+    /// the search calls this at every node.
+    pub fn gen_into(&self, out: &mut MoveList) {
         out.clear();
         let p = self.turn;
         for i in 0..self.b.n {
@@ -254,7 +366,9 @@ impl Game {
                 let t = t as usize;
                 if self.can_land(p, t) {
                     seen.set(t);
-                    out.push(Mv::new(i as u32, t as u32));
+                    if !out.push(Mv::new(i as u32, t as u32)) {
+                        return;
+                    }
                 }
             }
             if self.b.rail[i].is_empty() {
@@ -263,9 +377,17 @@ impl Game {
             if cd == ENG {
                 let mut seen_walk = Bits::EMPTY;
                 seen_walk.set(i);
-                let mut stack: Vec<u32> = vec![i as u32];
-                while let Some(cur) = stack.pop() {
-                    for &nb in &self.b.rail[cur as usize] {
+                // Uninitialised: only `sp` entries are ever read, and zeroing
+                // 129 words per engineer per node is pure waste.
+                let mut stack = [MaybeUninit::<u32>::uninit(); MAX_NODES];
+                let mut sp = 0usize;
+                stack[sp] = MaybeUninit::new(i as u32);
+                sp += 1;
+                while sp > 0 {
+                    sp -= 1;
+                    // SAFETY: written when pushed.
+                    let cur = unsafe { stack[sp].assume_init() } as usize;
+                    for &nb in &self.b.rail[cur] {
                         let nb = nb as usize;
                         if seen_walk.get(nb) {
                             continue;
@@ -274,12 +396,17 @@ impl Game {
                             seen_walk.set(nb);
                             if !seen.get(nb) {
                                 seen.set(nb);
-                                out.push(Mv::new(i as u32, nb as u32));
+                                if !out.push(Mv::new(i as u32, nb as u32)) {
+                                    return;
+                                }
                             }
-                            stack.push(nb as u32);
+                            stack[sp] = MaybeUninit::new(nb as u32);
+                            sp += 1;
                         } else if self.can_land(p, nb) && !seen.get(nb) {
                             seen.set(nb);
-                            out.push(Mv::new(i as u32, nb as u32));
+                            if !out.push(Mv::new(i as u32, nb as u32)) {
+                                return;
+                            }
                         }
                     }
                 }
@@ -292,12 +419,16 @@ impl Game {
                         if self.code[t] == EMPTY {
                             if !seen.get(t) {
                                 seen.set(t);
-                                out.push(Mv::new(i as u32, t as u32));
+                                if !out.push(Mv::new(i as u32, t as u32)) {
+                                    return;
+                                }
                             }
                         } else {
                             if self.can_land(p, t) && !seen.get(t) {
                                 seen.set(t);
-                                out.push(Mv::new(i as u32, t as u32));
+                                if !out.push(Mv::new(i as u32, t as u32)) {
+                                    return;
+                                }
                             }
                             break;
                         }
@@ -310,12 +441,16 @@ impl Game {
                         if self.code[t] == EMPTY {
                             if !seen.get(t) {
                                 seen.set(t);
-                                out.push(Mv::new(i as u32, t as u32));
+                                if !out.push(Mv::new(i as u32, t as u32)) {
+                                    return;
+                                }
                             }
                         } else {
                             if self.can_land(p, t) && !seen.get(t) {
                                 seen.set(t);
-                                out.push(Mv::new(i as u32, t as u32));
+                                if !out.push(Mv::new(i as u32, t as u32)) {
+                                    return;
+                                }
                             }
                             break;
                         }
@@ -323,6 +458,15 @@ impl Game {
                 }
             }
         }
+    }
+
+    /// Does the player to move have a legal move? Stops at the first one:
+    /// `end_turn` asks this after every single move, so it must not generate a
+    /// whole move list.
+    pub fn has_move(&self) -> bool {
+        let mut l = MoveList::with_limit(1);
+        self.gen_into(&mut l);
+        !l.is_empty()
     }
 
     fn reveal_flag_of(&mut self, p: u8) {
@@ -360,7 +504,16 @@ impl Game {
 
     /// Apply a legal move and update the status. Returns what happened.
     pub fn apply(&mut self, mv: Mv) -> Hist {
-        self.resolve(mv, None).expect("legal move")
+        self.resolve(mv, None, true).expect("legal move")
+    }
+
+    /// Apply a legal move without appending to the move log.
+    ///
+    /// The search only needs the resulting position, and its clones start with
+    /// an empty log, so `apply` allocated a fresh `Vec` in every node. A profile
+    /// showed the malloc traffic was comparable to the move generator itself.
+    pub fn apply_silent(&mut self, mv: Mv) {
+        self.resolve(mv, None, false).expect("legal move");
     }
 
     /// Apply a move whose fight result was decided outside the engine. This is
@@ -374,7 +527,19 @@ impl Game {
             Reported::Both => Some(Fight::BothDie),
             Reported::Flag => Some(Fight::FlagTaken),
         };
-        self.resolve(mv, forced)
+        self.resolve(mv, forced, true)
+    }
+
+    /// `apply_reported` without the move log (search only).
+    pub fn apply_reported_silent(&mut self, mv: Mv, rep: Reported) -> Result<(), String> {
+        let forced = match rep {
+            Reported::Auto => None,
+            Reported::Win => Some(Fight::AttackerWins),
+            Reported::Lose => Some(Fight::DefenderWins),
+            Reported::Both => Some(Fight::BothDie),
+            Reported::Flag => Some(Fight::FlagTaken),
+        };
+        self.resolve(mv, forced, false).map(|_| ())
     }
 
     /// Apply a reported fight and mask every piece identity the operator did
@@ -399,7 +564,7 @@ impl Game {
         Ok(*h)
     }
 
-    fn resolve(&mut self, mv: Mv, forced: Option<Fight>) -> Result<Hist, String> {
+    fn resolve(&mut self, mv: Mv, forced: Option<Fight>, record: bool) -> Result<Hist, String> {
         debug_assert!(self.is_legal(mv), "illegal move applied: {:?}", mv);
         let from = mv.from as usize;
         let to = mv.to as usize;
@@ -471,7 +636,9 @@ impl Game {
                 }
             }
         }
-        self.history.push(h);
+        if record {
+            self.history.push(h);
+        }
         self.end_turn();
         Ok(h)
     }
@@ -517,9 +684,7 @@ impl Game {
             if !self.seats[self.turn as usize] || !self.alive[self.turn as usize] {
                 continue;
             }
-            let mut v = Vec::new();
-            self.gen_moves(&mut v);
-            if v.is_empty() {
+            if !self.has_move() {
                 // A player with no legal move loses.
                 let p = self.turn;
                 self.eliminate(p);
@@ -545,9 +710,9 @@ impl Game {
         if !is_mobile(cd) || self.b.nk[mv.from as usize] == NodeKind::Hq {
             return false;
         }
-        let mut v = Vec::new();
-        self.gen_moves(&mut v);
-        v.contains(&mv)
+        let mut v = MoveList::new();
+        self.gen_into(&mut v);
+        v.as_slice().contains(&mv)
     }
 
     /// Build a fresh game with one full layout for every player.
@@ -568,9 +733,9 @@ impl Game {
     pub fn moves_for(&self, p: u8) -> Vec<Mv> {
         let mut t = self.clone_light();
         t.turn = p;
-        let mut v = Vec::new();
-        t.gen_moves(&mut v);
-        v
+        let mut list = MoveList::new();
+        t.gen_into(&mut list);
+        list.as_slice().to_vec()
     }
 
     /// Sample a full position consistent with what `viewer` knows.

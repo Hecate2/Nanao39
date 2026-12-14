@@ -354,36 +354,29 @@ pub fn terms(g: &Game, team: u8, w: &Weights) -> Terms {
         out.position += sign * pos;
         out.risk += sign * risk;
     }
-    if w.hq_guard != 0.0 {
-        for p in 0..4u8 {
-            if !g.seats[p as usize] || !g.alive[p as usize] {
+    // How well the flag is screened. One pass over the board, not one per seat:
+    // the old loop walked every node four times and was a large share of `eval`.
+    if w.hq_guard != 0.0 || w.flag_danger != 0.0 {
+        for i in 0..g.b.n {
+            if g.code[i] != FLAG {
+                continue;
+            }
+            let p = g.owner[i];
+            if p == NOBODY || !g.seats[p as usize] || !g.alive[p as usize] {
                 continue;
             }
             let sign = if g.teams[p as usize] == team { 1.0 } else { -1.0 };
-            for i in 0..g.b.n {
-                if g.owner[i] == p && g.code[i] == FLAG {
-                    let mut guard = 0.0;
-                    for &nb in &g.b.road[i] {
-                        if g.owner[nb as usize] == p && g.code[nb as usize] == MINE {
-                            guard += 1.0;
-                        }
+            if w.hq_guard != 0.0 {
+                let mut guard = 0.0;
+                for &nb in &g.b.road[i] {
+                    if g.owner[nb as usize] == p && g.code[nb as usize] == MINE {
+                        guard += 1.0;
                     }
-                    out.flag += sign * w.hq_guard * guard;
                 }
+                out.flag += sign * w.hq_guard * guard;
             }
-        }
-    }
-    if w.flag_danger > 0.0 {
-        if let Some(near) = &near {
-            for p in 0..4u8 {
-                if !g.seats[p as usize] || !g.alive[p as usize] {
-                    continue;
-                }
-                let sign = if g.teams[p as usize] == team { 1.0 } else { -1.0 };
-                for i in 0..g.b.n {
-                    if g.owner[i] != p || g.code[i] != FLAG {
-                        continue;
-                    }
+            if w.flag_danger > 0.0 {
+                if let Some(near) = &near {
                     let mut threat = false;
                     for o in 0..4u8 {
                         if near[i] & (1 << o) != 0 && g.teams[o as usize] != g.teams[p as usize] {

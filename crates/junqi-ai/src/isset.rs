@@ -18,7 +18,7 @@
 use junqi_core::*;
 
 use crate::eval::{eval, Weights};
-use crate::search::{order, quiesce, QUIESCE_DEPTH, WIN};
+use crate::search::{order_vec, quiesce, QUIESCE_DEPTH, WIN};
 
 fn terminal(g: &Game, winner: u8, team: u8) -> f32 {
     if winner == team {
@@ -41,7 +41,7 @@ fn union_moves(live: &[&Game], turn: u8) -> Vec<Mv> {
             }
         }
     }
-    order(live[0], &mut out);
+    order_vec(live[0], &mut out);
     out
 }
 
@@ -98,7 +98,7 @@ fn value(worlds: &[Game], depth: u32, team: u8, w: &Weights, k: usize) -> f32 {
         return s / n;
     }
     if k > 0 && cand.len() > k {
-        order(live[0], &mut cand);
+        order_vec(live[0], &mut cand);
         cand.truncate(k);
     }
     let mut best = if ours {

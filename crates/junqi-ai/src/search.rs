@@ -1,3 +1,5 @@
+use std::mem::MaybeUninit;
+
 use junqi_core::*;
 
 use crate::eval::{eval, quick_value, Weights};
@@ -111,7 +113,7 @@ fn chance_value(
             continue;
         }
         let mut c = g.clone_light();
-        if c.apply_reported(mv, rep).is_err() {
+        if c.apply_reported_silent(mv, rep).is_err() {
             continue;
         }
         v += (p / total)
@@ -162,15 +164,20 @@ pub fn search(
     if g.teams[g.turn as usize] != team {
         return -search(g, depth, -beta0, -alpha0, 1 - team, w, quiet, pools);
     }
-    let mut moves = g.legal_moves();
+    let mut moves = MoveList::new();
+    g.gen_into(&mut moves);
     if moves.is_empty() {
         return eval(g, team, w);
     }
-    order(g, &mut moves);
+    let mut keys = order_keys(g, &moves);
     let mut alpha = alpha0;
     let mut best = -WIN * 2.0;
     let mut first = true;
-    for mv in moves {
+    for i in 0..moves.n {
+        let b = pick_best(&keys, i, moves.n);
+        moves.swap(i, b);
+        keys.swap(i, b);
+        let mv = moves.get(i);
         // A capture into an unrevealed square is a chance node: the mover does
         // not know what it is hitting. Resolving it from the sampled world
         // would give the mover knowledge it does not have.
@@ -184,7 +191,7 @@ pub fn search(
             Some(v) => v,
             None => {
                 let mut c = g.clone_light();
-                c.apply(mv);
+                c.apply_silent(mv);
                 // Principal variation search: later moves only get a null
                 // window and are re-searched when they beat the best so far.
                 let mut v = if first {
@@ -238,16 +245,21 @@ pub fn quiesce(g: &mut Game, q: u32, alpha0: f32, beta0: f32, team: u8, w: &Weig
     if alpha >= beta0 {
         return stand;
     }
-    let mut moves = g.legal_moves();
-    moves.retain(|&m| g.code[m.to as usize] != EMPTY);
+    let mut moves = MoveList::new();
+    g.gen_into(&mut moves);
+    moves.retain_captures(g);
     if moves.is_empty() {
         return stand;
     }
-    order(g, &mut moves);
+    let mut keys = order_keys(g, &moves);
     let mut best = stand;
-    for mv in moves {
+    for i in 0..moves.n {
+        let b = pick_best(&keys, i, moves.n);
+        moves.swap(i, b);
+        keys.swap(i, b);
+        let mv = moves.get(i);
         let mut c = g.clone_light();
-        c.apply(mv);
+        c.apply_silent(mv);
         let v = -quiesce(&mut c, q - 1, -beta0, -alpha, 1 - team, w);
         if v > best {
             best = v;
@@ -262,23 +274,74 @@ pub fn quiesce(g: &mut Game, q: u32, alpha0: f32, beta0: f32, team: u8, w: &Weig
     best
 }
 
-/// Captures first, biggest victim first, then moves toward the enemy.
-pub fn order(g: &Game, moves: &mut Vec<Mv>) {
-    let mut keyed: Vec<(f32, Mv)> = moves
-        .iter()
-        .map(|&m| {
-            let def = g.code[m.to as usize];
-            let mut k = 0.0;
-            if def != EMPTY {
-                k += 50.0 + quick_value(def);
-            } else {
-                let r = g.b.local_row(m.to) as f32;
-                k += (6.0 - r) * 0.1;
-            }
-            (k, m)
-        })
-        .collect();
-    keyed.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    moves.clear();
-    moves.extend(keyed.into_iter().map(|(_, m)| m));
+/// Sort key of one move: captures first, biggest victim first, then moves
+/// toward the enemy.
+#[inline]
+pub fn key_of(g: &Game, m: Mv) -> f32 {
+    let def = g.code[m.to as usize];
+    if def != EMPTY {
+        50.0 + quick_value(def)
+    } else {
+        let r = g.b.local_row(m.to) as f32;
+        (6.0 - r) * 0.1
+    }
+}
+
+/// Sort keys kept in a parallel array so that the search can pick the next best
+/// move lazily: a node that cuts off after two moves never pays for sorting the
+/// other forty. Uninitialised for the same reason as `MoveList` (a `[f32; 384]`
+/// initialisation per node was visible as `memset`).
+pub struct Keys {
+    k: [MaybeUninit<f32>; MAX_MOVES],
+}
+
+impl Keys {
+    fn new() -> Keys {
+        Keys {
+            k: [MaybeUninit::uninit(); MAX_MOVES],
+        }
+    }
+
+    #[inline]
+    fn get(&self, i: usize) -> f32 {
+        // SAFETY: `order_keys` initialises exactly `moves.n` entries and only
+        // those are read; every bit pattern is a valid `f32`.
+        unsafe { *self.k[i].assume_init_ref() }
+    }
+
+    #[inline]
+    fn swap(&mut self, i: usize, j: usize) {
+        self.k.swap(i, j);
+    }
+}
+
+pub fn order_keys(g: &Game, moves: &MoveList) -> Keys {
+    let mut keys = Keys::new();
+    for i in 0..moves.n {
+        keys.k[i] = MaybeUninit::new(key_of(g, moves.get(i)));
+    }
+    keys
+}
+
+/// Same ordering for callers that keep a `Vec` (information-set search, the
+/// adapters). Allocates, so the search itself does not use it.
+pub fn order_vec(g: &Game, moves: &mut Vec<Mv>) {
+    moves.sort_by(|a, b| {
+        key_of(g, *b)
+            .partial_cmp(&key_of(g, *a))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+}
+
+/// Index of the highest key at or after `from`. Ties keep generator order, so
+/// this reproduces a stable descending sort exactly.
+#[inline]
+fn pick_best(keys: &Keys, from: usize, n: usize) -> usize {
+    let mut best = from;
+    for i in (from + 1)..n {
+        if keys.get(i) > keys.get(best) {
+            best = i;
+        }
+    }
+    best
 }
