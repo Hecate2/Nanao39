@@ -95,6 +95,11 @@ fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
             b.deaths = true;
             Box::new(b)
         }
+        "pimc2nd" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.deaths = false;
+            Box::new(b)
+        }
         "pimc2vote" => {
             let mut b = PimcBot::new(seed, w, 2, 4);
             b.decide = Decide::Vote;

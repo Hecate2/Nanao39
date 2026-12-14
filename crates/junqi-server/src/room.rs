@@ -77,6 +77,8 @@ pub struct Room {
     /// Advice mode: the other pieces are unknown and the user reports each
     /// fight result. The engine only knows the operator's own layout.
     pub report: bool,
+    /// Which seat's pieces the operator actually knows in an advice room.
+    pub report_seat: usize,
 }
 
 fn now_ms() -> u64 {
@@ -101,6 +103,7 @@ impl Room {
             created: now_ms(),
             bot_ms: 0,
             report: false,
+            report_seat: 0,
         }
     }
 
@@ -109,6 +112,7 @@ impl Room {
     pub fn observed(id: &str, key: &str, map: MapKind, vis: Visibility, seats: [Seat; 4]) -> Room {
         let mut r = Room::new(id, key, map, vis, seats);
         r.report = true;
+        r.report_seat = 0;
         let mut mask = [false; 4];
         for p in 0..4 {
             mask[p] = r.board.camp_exists[p];
@@ -143,6 +147,7 @@ impl Room {
             g.owner[n as usize] = seat as u8;
             g.known[n as usize] = EMPTY;
         }
+        self.report_seat = seat;
         self.version += 1;
         Ok(())
     }
@@ -246,7 +251,7 @@ impl Room {
             return Err("illegal move".into());
         }
         if report {
-            g.apply_reported(mv, rep)?;
+            g.apply_reported_as(mv, rep, self.report_seat as u8)?;
         } else {
             g.apply(mv);
         }

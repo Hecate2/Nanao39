@@ -87,6 +87,10 @@ pub struct Hist {
     pub to: u32,
     pub att: u8,
     pub def: u8,
+    /// Owner of the defender. Needed in four-player games to attribute a
+    /// death hint to one of the two opponents; the square alone is ambiguous
+    /// after the board has changed.
+    pub def_owner: u8,
     pub fight: Fight,
 }
 
@@ -373,6 +377,28 @@ impl Game {
         self.resolve(mv, forced)
     }
 
+    /// Apply a reported fight and mask every piece identity the operator did
+    /// not actually know (advice mode). The board uses placeholder codes for
+    /// unknown pieces, so leaving those in the public history would let the
+    /// inference layer "learn" from a fake identity. The operator's own
+    /// pieces stay known: they are the only codes we may reason from.
+    pub fn apply_reported_as(
+        &mut self,
+        mv: Mv,
+        rep: Reported,
+        known_seat: u8,
+    ) -> Result<Hist, String> {
+        self.apply_reported(mv, rep)?;
+        let h = self.history.last_mut().ok_or("missing history")?;
+        if h.player != known_seat {
+            h.att = EMPTY;
+        }
+        if h.def_owner != known_seat {
+            h.def = EMPTY;
+        }
+        Ok(*h)
+    }
+
     fn resolve(&mut self, mv: Mv, forced: Option<Fight>) -> Result<Hist, String> {
         debug_assert!(self.is_legal(mv), "illegal move applied: {:?}", mv);
         let from = mv.from as usize;
@@ -386,16 +412,17 @@ impl Game {
         if forced.is_some() && def == EMPTY {
             return Err("target square is empty".into());
         }
+        let victim = if def != EMPTY { self.owner[to] } else { NOBODY };
         let mut h = Hist {
             player: p,
             from: mv.from,
             to: mv.to,
             att,
             def,
+            def_owner: victim,
             fight: Fight::Moved,
         };
         self.ply += 1;
-        let victim = if def != EMPTY { self.owner[to] } else { NOBODY };
 
         if def == EMPTY {
             self.code[to] = att;
@@ -569,6 +596,13 @@ impl Game {
             return (lo, no_mine, no_bomb);
         }
         let my_team = self.teams[viewer as usize];
+        // In dark mode we cannot see an ally's piece, so a fight involving
+        // that piece says nothing about the enemy's rank. Using the true code
+        // here would silently leak hidden information into the sampler.
+        let attacker_known =
+            |h: &Hist| h.att != EMPTY && (self.vis != Visibility::Dark || h.player == viewer);
+        let defender_known =
+            |h: &Hist| h.def != EMPTY && (self.vis != Visibility::Dark || h.def_owner == viewer);
         for h in &self.history {
             let from = h.from as usize;
             let to = h.to as usize;
@@ -576,6 +610,7 @@ impl Game {
             // The attacker leaves `from`; the occupant of `to` is about to
             // change. Drop both squares' old constraints first.
             let (carry_lo, carry_nm, carry_nb) = (lo[from], no_mine[from], no_bomb[from]);
+            let (def_lo, def_nm, def_nb) = (lo[to], no_mine[to], no_bomb[to]);
             lo[from] = 0;
             no_mine[from] = false;
             no_bomb[from] = false;
@@ -592,20 +627,38 @@ impl Game {
                     lo[to] = carry_lo;
                     no_mine[to] = carry_nm;
                     no_bomb[to] = carry_nb;
-                    if h.fight == Fight::AttackerWins && rank(h.def) > 0 {
-                        lo[to] = lo[to].max(rank(h.def) + 1);
+                    if h.fight == Fight::AttackerWins {
+                        // A bomb would have died too.
                         no_bomb[to] = true;
+                        if rank(h.def) > 0 && defender_known(h) {
+                            lo[to] = lo[to].max(rank(h.def) + 1);
+                        }
                     }
                 }
                 Fight::DefenderWins => {
-                    if enemy_attacker || h.att == BOMB {
-                        continue; // our defender survived, or both died
+                    // Our attack failed; the enemy defender is still on `to`.
+                    // If the attacker was an ally's hidden piece, its rank is
+                    // unknown to us, so this fight teaches us nothing.
+                    if enemy_attacker || !attacker_known(h) {
+                        continue;
                     }
-                    // Our attack failed: the enemy defender is still on `to`.
+                    // Restore what earlier fights said about this defender:
+                    // losing another attacker does not make it weaker.
+                    lo[to] = def_lo;
+                    no_mine[to] = def_nm;
+                    no_bomb[to] = def_nb;
+                    // A hidden piece that survived an attack cannot be a mine:
+                    // a surviving mine is revealed to everyone by `resolve`.
+                    // The sampler only sees hidden squares, so allowing a mine
+                    // here would contradict information we already have.
+                    no_mine[to] = true;
+                    if h.att == BOMB {
+                        continue; // a bomb would have died too
+                    }
                     if rank(h.att) > 0 {
                         lo[to] = lo[to].max(rank(h.att) + 1);
                     }
-                    no_bomb[to] = true; // a bomb would have killed both
+                    no_bomb[to] = true;
                     if h.att == ENG {
                         no_mine[to] = true; // an engineer would have cleared it
                     }
@@ -628,7 +681,7 @@ impl Game {
     /// follows the piece across later moves and is dropped when it dies.
     fn engineer_flags(&self, viewer: u8, bounds: bool) -> [bool; MAX_NODES] {
         let mut eng = [false; MAX_NODES];
-        if !bounds || self.nplayers() != 2 {
+        if !bounds {
             return eng;
         }
         let my_team = self.teams[viewer as usize];
@@ -636,14 +689,23 @@ impl Game {
             let from = h.from as usize;
             let to = h.to as usize;
             let carried = eng[from];
+            let def_eng = eng[to];
             eng[from] = false;
             eng[to] = false;
             if self.teams[h.player as usize] == my_team {
                 continue; // our own piece, we know it already
             }
-            let is_eng = carried || self.b.is_engineer_only_move(h.from, h.to);
+            // Beating a known mine is only possible for an engineer. This is
+            // another hard read, like a railway turn. In dark mode an ally's
+            // mine is not known to us, so only use our own (or visible) mine.
+            let beat_known_mine = h.fight == Fight::AttackerWins
+                && h.def == MINE
+                && (self.vis != Visibility::Dark || h.def_owner == viewer);
+            let is_eng =
+                carried || beat_known_mine || self.b.is_engineer_only_move(h.from, h.to);
             match h.fight {
                 Fight::Moved | Fight::AttackerWins => eng[to] = is_eng,
+                Fight::DefenderWins => eng[to] = def_eng, // the defender stayed
                 _ => {} // the attacker died in both-die / defender-wins
             }
         }
@@ -651,12 +713,18 @@ impl Game {
     }
 
     /// Possible codes of each enemy piece that died in a fight, from
-    /// `viewer`'s information only. We use our own piece codes (which we know)
-    /// plus the public result — never the hidden code of an enemy piece.
-    /// In a four-player game we cannot tell which enemy lost a piece, so this
-    /// is only sound for a two-sided game.
-    fn death_hints(&self, viewer: u8) -> Vec<[u8; NUM_CODES]> {
+    /// `viewer`'s information only, grouped by the player who lost the piece.
+    /// We use only pieces whose code this viewer could actually see (own
+    /// pieces, or allies in non-dark modes) plus the public result — never the
+    /// hidden code of an unseen piece. Attributing the death to an owner is
+    /// what makes this sound in four-player games too: two opponents share a
+    /// team, but their piece pools are separate.
+    fn death_hints(&self, viewer: u8) -> Vec<(u8, [u8; NUM_CODES])> {
         let my_team = self.teams[viewer as usize];
+        let attacker_known =
+            |h: &Hist| h.att != EMPTY && (self.vis != Visibility::Dark || h.player == viewer);
+        let defender_known =
+            |h: &Hist| h.def != EMPTY && (self.vis != Visibility::Dark || h.def_owner == viewer);
         let mut out = Vec::new();
         let mask = |cs: &[u8]| {
             let mut a = [0u8; NUM_CODES];
@@ -670,56 +738,89 @@ impl Game {
         let mobile_upto = |r: u8| -> Vec<u8> {
             (ENG..=CIC).filter(|&c| rank(c) <= r).collect()
         };
+        let any_mobile = || -> Vec<u8> {
+            let mut v = mobile_upto(9);
+            v.push(BOMB);
+            v
+        };
         for h in &self.history {
             if self.teams[h.player as usize] == my_team {
-                // Our attack: h.att is ours and known, their defender died.
+                // Our (or our ally's) attack. The defender is an enemy and
+                // died in these outcomes. If an ally's hidden attacker is
+                // unknown to us, the fight says nothing about the defender.
+                if !attacker_known(h) {
+                    continue;
+                }
                 match h.fight {
                     Fight::AttackerWins => {
                         if h.att == ENG {
-                            out.push(mask(&[ENG, MINE])); // cleared a mine or ate a 工兵
+                            // Only an engineer beats a mine; it would have
+                            // tied another engineer, so the victim is a mine.
+                            out.push((h.def_owner, mask(&[MINE])));
                         } else {
-                            out.push(mask(&mobile_upto(rank(h.att).saturating_sub(1))));
+                            out.push((
+                                h.def_owner,
+                                mask(&mobile_upto(rank(h.att).saturating_sub(1))),
+                            ));
                         }
                     }
                     Fight::BothDie => {
                         if h.att == BOMB {
-                            out.push(mask(&mobile_upto(9)));
+                            // A bomb ties any non-flag piece, mines included.
+                            let mut cs = any_mobile();
+                            cs.push(MINE);
+                            out.push((h.def_owner, mask(&cs)));
                         } else {
                             let mut cs: Vec<u8> = (ENG..=CIC)
                                 .filter(|&c| rank(c) == rank(h.att))
                                 .collect();
                             cs.push(BOMB);
-                            out.push(mask(&cs));
+                            out.push((h.def_owner, mask(&cs)));
                         }
                     }
-                    Fight::FlagTaken => out.push(mask(&[FLAG])),
+                    Fight::FlagTaken => out.push((h.def_owner, mask(&[FLAG]))),
                     _ => {}
                 }
             } else {
-                // Their attack: h.def was ours and known, their attacker died.
+                // An enemy attack. The attacker died in these outcomes; the
+                // defender is ours (or our ally's) and must be visible to us
+                // for its rank to imply anything about the attacker.
+                if !defender_known(h) {
+                    continue;
+                }
                 match h.fight {
                     Fight::DefenderWins if h.def == MINE => {
                         // An engineer would have cleared our mine instead.
                         let mut cs: Vec<u8> = (PLT..=CIC).collect();
                         cs.push(BOMB);
-                        out.push(mask(&cs));
+                        out.push((h.player, mask(&cs)));
                     }
-                    Fight::DefenderWins if h.def == BOMB => out.push(mask(&mobile_upto(9))),
+                    Fight::DefenderWins if h.def == BOMB => {
+                        // A bomb attacker would have tied too; the attacker
+                        // that died here is an ordinary mobile piece.
+                        out.push((h.player, mask(&mobile_upto(9))))
+                    }
                     Fight::DefenderWins => {
                         let mut cs = mobile_upto(rank(h.def).saturating_sub(1));
                         cs.push(BOMB);
-                        out.push(mask(&cs));
+                        out.push((h.player, mask(&cs)));
                     }
                     Fight::BothDie if h.def == MINE => {
-                        out.push(mask(&[BOMB])); // only a bomb trades with a mine
+                        out.push((h.player, mask(&[BOMB]))); // only a bomb trades with a mine
                     }
-                    Fight::BothDie if h.def == BOMB => out.push(mask(&mobile_upto(9))),
+                    Fight::BothDie if h.def == BOMB => {
+                        // Another bomb also ties; any mobile piece can be the
+                        // attacker here.
+                        let mut cs = any_mobile();
+                        cs.push(BOMB);
+                        out.push((h.player, mask(&cs)));
+                    }
                     Fight::BothDie => {
                         let mut cs: Vec<u8> = (ENG..=CIC)
                             .filter(|&c| rank(c) == rank(h.def))
                             .collect();
                         cs.push(BOMB);
-                        out.push(mask(&cs));
+                        out.push((h.player, mask(&cs)));
                     }
                     _ => {}
                 }
@@ -778,9 +879,19 @@ impl Game {
         let mut last_arrival: [Option<u8>; MAX_NODES] = [None; MAX_NODES];
         for h in &self.history {
             last_arrival[h.from as usize] = Some(NOBODY);
-            last_arrival[h.to as usize] = Some(h.player);
+            // Record who actually occupies `to` after the fight, not always
+            // the mover. A failed attack leaves the defender where it was, so
+            // its "has moved" status must be preserved; a mutual kill empties
+            // the square; otherwise the attacker moved in.
+            match h.fight {
+                Fight::Moved | Fight::AttackerWins | Fight::FlagTaken => {
+                    last_arrival[h.to as usize] = Some(h.player)
+                }
+                Fight::DefenderWins => {}
+                Fight::BothDie => last_arrival[h.to as usize] = Some(NOBODY),
+            }
         }
-        let hints = if deaths && self.nplayers() == 2 {
+        let hints = if deaths {
             Some(self.death_hints(viewer))
         } else {
             None
@@ -805,13 +916,23 @@ impl Game {
                     unknown.push(i);
                 }
             }
-            // Remove pieces known to have died. Only do this for the enemy
-            // seat: our own deaths are already reflected in a shorter piece
-            // list and visible codes.
+            // Never leave a hidden square holding the true code. Every slot
+            // we do not explicitly fill below must be overwritten, otherwise
+            // an impossible constraint would leak the real position to the
+            // sampler. We fill all slots at the end.
+            for &i in &unknown {
+                g.code[i] = EMPTY;
+            }
+            // Remove pieces known to have died. This is sound per player: the
+            // defender's owner is recorded in the history, so four-player
+            // games can use the same inference as two-player games.
             let is_enemy = self.teams[p as usize] != self.teams[viewer as usize];
-            if is_enemy {
+            if is_enemy && !unknown.is_empty() {
                 if let Some(hs) = &hints {
-                    for hint in hs {
+                    for (owner, hint) in hs {
+                        if *owner != p {
+                            continue;
+                        }
                         let total: u32 = (1..NUM_CODES)
                             .filter(|&c| hint[c] > 0 && avail[c] > 0)
                             .map(|c| avail[c] as u32)
@@ -836,8 +957,9 @@ impl Game {
             if unknown.is_empty() {
                 continue;
             }
-            // A piece seen making a railway turn is certainly an engineer.
-            // Lock it in before other codes can consume the engineer quota.
+            // A piece pinned to be an engineer by a railway turn or by
+            // beating a known mine is certainly an engineer. Lock it in
+            // before other codes can consume the engineer quota.
             if bounds {
                 let forced: Vec<usize> = unknown
                     .iter()
@@ -887,15 +1009,23 @@ impl Game {
                 unknown.retain(|&x| x != idx);
             }
             avail[MINE as usize] = 0;
-            // Everything else at random from what is left.
+            // Everything else at random from what is left. These are the
+            // *starting* placement rules plus what the move log proves:
+            // a piece that moved is not a mine/flag, an unmoved piece on the
+            // front row is not a bomb, the flag is in a headquarters and a
+            // mine in the back two rows.
             for &idx in unknown.iter() {
-                let only_mobile = last_arrival[idx] == Some(p);
+                let row = self.b.local_row(idx as u32);
+                let moved = last_arrival[idx] == Some(p);
                 let usable = |c: usize| {
                     avail[c] > 0
-                        && !(only_mobile && (c == MINE as usize || c == FLAG as usize))
+                        && !(moved && (c == MINE as usize || c == FLAG as usize))
                         && (rank(c as u8) == 0 || rank(c as u8) >= lo[idx])
                         && !(no_bomb[idx] && c == BOMB as usize)
                         && !(eng_flag[idx] && c != ENG as usize)
+                        && !(c == FLAG as usize && self.b.nk[idx] != NodeKind::Hq)
+                        && !(c == MINE as usize && row < 5)
+                        && !(c == BOMB as usize && !moved && row == 1)
                 };
                 let weight = |c: usize| -> f32 {
                     let mut w = avail[c] as f32;
@@ -909,7 +1039,14 @@ impl Game {
                 };
                 let total: f32 = (1..NUM_CODES).filter(|&c| usable(c)).map(weight).sum();
                 if total <= 0.0 {
-                    break;
+                    // Inconsistent hard constraints (should not happen for a
+                    // legal history). Preserve the piece count rather than
+                    // exposing the true code that `clone_light` copied.
+                    if let Some(c) = (1..NUM_CODES).find(|&c| avail[c] > 0) {
+                        g.code[idx] = c as u8;
+                        avail[c] -= 1;
+                    }
+                    continue;
                 }
                 let mut pick = (rng.next_u64() as f32 / u64::MAX as f32) * total;
                 let mut chosen = 0u8;
@@ -1198,6 +1335,129 @@ mod tests {
     }
 
     #[test]
+    fn death_hint_count_matches_enemy_deaths() {
+        // Every enemy fight death produces exactly one pool hint. If the
+        // count drifts, the sampler would remove too many/few pieces.
+        for seed in 0..12u64 {
+            let b = Arc::new(Board::new(MapKind::Two));
+            let mut rng = Rng::new(seed);
+            let mut g = Game::with_seats(b.clone(), Visibility::Dark, [true, false, true, false]);
+            for (n, c) in setup::random_layout(&b, 0, &mut rng) {
+                g.force_place(0, n, c);
+            }
+            for (n, c) in setup::random_layout(&b, 2, &mut rng) {
+                g.force_place(2, n, c);
+            }
+            g.turn = 0;
+            let mut ply = 0;
+            while g.status == Status::Playing && ply < 500 {
+                let ms = g.legal_moves();
+                if ms.is_empty() {
+                    break;
+                }
+                let mv = ms[rng.below(ms.len() as u32) as usize];
+                g.apply(mv);
+                ply += 1;
+            }
+            let hints = g.death_hints(0).len();
+            let mut enemy_deaths = 0;
+            for h in &g.history {
+                if g.teams[h.player as usize] == g.teams[0] {
+                    if matches!(
+                        h.fight,
+                        Fight::AttackerWins | Fight::BothDie | Fight::FlagTaken
+                    ) {
+                        enemy_deaths += 1;
+                    }
+                } else if matches!(h.fight, Fight::DefenderWins | Fight::BothDie) {
+                    enemy_deaths += 1;
+                }
+            }
+            assert_eq!(hints, enemy_deaths, "seed {} hints vs deaths", seed);
+        }
+    }
+
+    #[test]
+    fn death_hint_masks_always_contain_the_true_dead_piece() {
+        // The sampler may choose any code inside a hint mask, but the true
+        // dead code must always be one of the choices. Otherwise the pool
+        // permanently loses a live piece.
+        for seed in 0..12u64 {
+            let b = Arc::new(Board::new(MapKind::Two));
+            let mut rng = Rng::new(seed + 100);
+            let mut g = Game::with_seats(b.clone(), Visibility::Dark, [true, false, true, false]);
+            for (n, c) in setup::random_layout(&b, 0, &mut rng) {
+                g.force_place(0, n, c);
+            }
+            for (n, c) in setup::random_layout(&b, 2, &mut rng) {
+                g.force_place(2, n, c);
+            }
+            g.turn = 0;
+            let mut ply = 0;
+            while g.status == Status::Playing && ply < 500 {
+                let ms = g.legal_moves();
+                if ms.is_empty() {
+                    break;
+                }
+                let mv = ms[rng.below(ms.len() as u32) as usize];
+                g.apply(mv);
+                ply += 1;
+            }
+            let hints = g.death_hints(0);
+            let mut k = 0;
+            for h in &g.history {
+                let dead = if g.teams[h.player as usize] == g.teams[0] {
+                    match h.fight {
+                        Fight::AttackerWins | Fight::BothDie | Fight::FlagTaken => h.def,
+                        _ => continue,
+                    }
+                } else {
+                    match h.fight {
+                        Fight::DefenderWins | Fight::BothDie => h.att,
+                        _ => continue,
+                    }
+                };
+                assert_eq!(hints[k].1[dead as usize], 1, "seed {} hint {}", seed, k);
+                k += 1;
+            }
+            assert_eq!(k, hints.len());
+        }
+    }
+
+    #[test]
+    fn reported_history_hides_codes_the_operator_did_not_know() {
+        // Advice mode uses placeholders for unknown pieces. A report must not
+        // smuggle those placeholders into the public history as if they were
+        // real identities.
+        let mut g = game_with(MapKind::Two, Visibility::Dark, [true, false, true, false]);
+        let ours = g.b.node(2, 5, 1);
+        let target = g.b.node(2, 5, 2);
+        g.force_place(0, ours, PLT);
+        g.force_place(2, target, ENG); // placeholder for an unknown enemy
+        g.turn = 0;
+        let mv = g.moves_for(0).into_iter().find(|m| m.to == target).unwrap();
+        let h = g.apply_reported_as(mv, Reported::Win, 0).unwrap();
+        assert_eq!(h.att, PLT, "our own attacker is known");
+        assert_eq!(h.def, EMPTY, "the enemy identity is unknown");
+        assert_eq!(h.def_owner, 2);
+
+        // An enemy attack on our piece: the defender's identity is known, the
+        // attacker's is not. Rank inference from our known defender still
+        // works, which is exactly what an advice bot should use.
+        let mut g = game_with(MapKind::Two, Visibility::Dark, [true, false, true, false]);
+        let ours = g.b.node(2, 5, 1);
+        let target = g.b.node(2, 4, 1);
+        g.force_place(0, target, PLT);
+        g.force_place(2, ours, ENG); // placeholder enemy attacker
+        g.turn = 2;
+        let mv = g.moves_for(2).into_iter().find(|m| m.to == target).unwrap();
+        let h = g.apply_reported_as(mv, Reported::Win, 0).unwrap();
+        assert_eq!(h.att, EMPTY, "the enemy attacker is unknown");
+        assert_eq!(h.def, PLT, "our defender is known");
+        assert!(g.rank_floor(0, target) > rank(PLT));
+    }
+
+    #[test]
     fn flag_capture_ends_game() {
         let mut g = game_with(MapKind::Two, Visibility::All, [true, false, true, false]);
         let flag = g.b.hq[2][0];
@@ -1332,9 +1592,10 @@ mod tests {
         // that — without reading the dead piece's real code.
         let hints = g.death_hints(0);
         assert_eq!(hints.len(), 1);
-        assert_eq!(hints[0][ENG as usize], 1);
-        assert_eq!(hints[0][PLT as usize], 0);
-        assert_eq!(hints[0][BOMB as usize], 0);
+        assert_eq!(hints[0].0, 2, "the south seat lost the piece");
+        assert_eq!(hints[0].1[ENG as usize], 1);
+        assert_eq!(hints[0].1[PLT as usize], 0);
+        assert_eq!(hints[0].1[BOMB as usize], 0);
         // With three hidden enemy pieces left, at most two can be 工兵.
         g.force_place(2, g.b.node(2, 3, 1), ENG);
         g.force_place(2, g.b.node(2, 3, 2), ENG);
@@ -1344,6 +1605,150 @@ mod tests {
             let d = g.determinize_deaths(0, &mut rng);
             let n = (0..d.b.n).filter(|&i| d.owner[i] == 2 && d.code[i] == ENG).count();
             assert!(n <= 2, "death-aware pool gave {} 工兵", n);
+        }
+    }
+
+    #[test]
+    fn engineer_win_means_the_victim_was_a_mine() {
+        // Engineer vs engineer is a tie, so an engineer that *wins* can only
+        // have cleared a mine. The old hint also allowed a surviving engineer,
+        // which would remove a live piece from the enemy pool.
+        let mut g = game_with(MapKind::Two, Visibility::Dark, [true, false, true, false]);
+        let ours = g.b.node(2, 5, 1);
+        let victim = g.b.node(2, 5, 2);
+        g.force_place(0, ours, ENG);
+        g.force_place(2, victim, MINE);
+        g.turn = 0;
+        let mv = g.moves_for(0).into_iter().find(|m| m.to == victim).unwrap();
+        assert_eq!(g.apply(mv).fight, Fight::AttackerWins);
+        let hints = g.death_hints(0);
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].0, 2);
+        assert_eq!(hints[0].1[MINE as usize], 1);
+        assert_eq!(hints[0].1[ENG as usize], 0, "the victim cannot be an engineer");
+    }
+
+    #[test]
+    fn a_bomb_tied_with_a_mine_can_have_killed_a_mine() {
+        let mut g = game_with(MapKind::Two, Visibility::Dark, [true, false, true, false]);
+        let ours = g.b.node(2, 5, 1);
+        let victim = g.b.node(2, 5, 2);
+        g.force_place(0, ours, BOMB);
+        g.force_place(2, victim, MINE);
+        g.turn = 0;
+        let mv = g.moves_for(0).into_iter().find(|m| m.to == victim).unwrap();
+        assert_eq!(g.apply(mv).fight, Fight::BothDie);
+        let hints = g.death_hints(0);
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].0, 2);
+        assert_eq!(hints[0].1[MINE as usize], 1);
+        assert_eq!(hints[0].1[BOMB as usize], 1);
+    }
+
+    #[test]
+    fn four_player_death_hints_belong_to_the_losing_owner() {
+        let mut g = game_with(MapKind::Four, Visibility::Dark, [true; 4]);
+        // Seat 0 (north) kills a 工兵 of seat 1 (east). Only east's pool may
+        // lose an engineer.
+        g.history.push(Hist {
+            player: 0,
+            from: g.b.node(0, 5, 1),
+            to: g.b.node(1, 5, 1),
+            att: PLT,
+            def: ENG,
+            def_owner: 1,
+            fight: Fight::AttackerWins,
+        });
+        let hints = g.death_hints(0);
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].0, 1);
+        assert_eq!(hints[0].1[ENG as usize], 1);
+        // A sound sampler is free to remove that engineer from seat 1, and
+        // must not touch the identity of any other seat.
+        g.force_place(2, g.b.node(2, 6, 1), CIC);
+        g.force_place(0, g.b.node(0, 6, 1), FLAG);
+        g.force_place(1, g.b.node(1, 6, 1), FLAG);
+        g.force_place(3, g.b.node(3, 6, 1), FLAG);
+        // Keep the sampler from needing a full setup: just check the hint
+        // bookkeeping above. Full sampling is covered by the two-player test.
+    }
+
+    #[test]
+    fn hidden_fights_in_dark_mode_do_not_leak_an_allies_piece() {
+        let mut g = game_with(MapKind::Four, Visibility::Dark, [true; 4]);
+        let to = g.b.node(1, 5, 1);
+        // Seat 2 is our ally. Its 排长 attacks east's 司令 and dies. We did
+        // not see the ally's piece, so we may not infer from its rank.
+        g.history.push(Hist {
+            player: 2,
+            from: g.b.node(2, 5, 1),
+            to,
+            att: PLT,
+            def: CIC,
+            def_owner: 1,
+            fight: Fight::DefenderWins,
+        });
+        assert!(g.death_hints(0).is_empty(), "ally's attacker code is unknown");
+        assert_eq!(g.rank_floor(0, to), 0, "do not infer from an unseen ally");
+        // In a two-player game the attacker is ours and visible, so the same
+        // fight *does* prove the defender is above a 排长.
+        let mut h = game_with(MapKind::Two, Visibility::Dark, [true, false, true, false]);
+        let to2 = h.b.node(2, 5, 1);
+        h.history.push(Hist {
+            player: 0,
+            from: h.b.node(2, 4, 1),
+            to: to2,
+            att: PLT,
+            def: CIC,
+            def_owner: 2,
+            fight: Fight::DefenderWins,
+        });
+        assert!(h.rank_floor(0, to2) > rank(PLT));
+    }
+
+    #[test]
+    fn determinize_respects_starting_placement_and_never_leaks_a_true_code() {
+        let b = Arc::new(Board::new(MapKind::Two));
+        let mut g = Game::with_seats(b.clone(), Visibility::Dark, [true, false, true, false]);
+        let front = g.b.node(2, 1, 1);
+        g.force_place(2, front, PLT);
+        let mut rng = Rng::new(31);
+        for _ in 0..200 {
+            let d = g.determinize(0, &mut rng);
+            let c = d.code[front as usize];
+            assert_ne!(c, BOMB, "an unmoved front-row piece cannot be a bomb");
+            assert_ne!(c, MINE, "a front-row piece cannot be a mine");
+            assert_ne!(c, FLAG, "the flag is in a headquarters");
+        }
+        // Make every hard-consistent code impossible for this moved defender:
+        // it walked to the front, then survived our 司令's attack. A moved
+        // piece is not a mine/flag, a bomb would have tied, and no rank is
+        // above 司令. The fallback must still overwrite the hidden square
+        // instead of leaving the true code copied by `clone_light`.
+        g.history.push(Hist {
+            player: 2,
+            from: g.b.node(2, 2, 1),
+            to: front,
+            att: PLT,
+            def: EMPTY,
+            def_owner: NOBODY,
+            fight: Fight::Moved,
+        });
+        g.history.push(Hist {
+            player: 0,
+            from: g.b.node(0, 2, 1),
+            to: front,
+            att: CIC,
+            def: CIC,
+            def_owner: 2,
+            fight: Fight::DefenderWins,
+        });
+        for _ in 0..40 {
+            let d = g.determinize_deaths(0, &mut rng);
+            assert_ne!(
+                d.code[front as usize], PLT,
+                "an unfillable slot must not expose the true code"
+            );
         }
     }
 
@@ -1369,6 +1774,31 @@ mod tests {
         for _ in 0..60 {
             let d = g.determinize_deaths(2, &mut rng);
             assert_eq!(d.code[to as usize], ENG, "turn-maker is pinned to 工兵");
+        }
+    }
+
+    #[test]
+    fn four_player_railway_turn_pins_an_enemy_to_engineer() {
+        // East (seat 1) is south's (seat 2) enemy in a four-player game. The
+        // same engineer-only railway turn must pin east's piece even though
+        // there are two opponents with separate piece pools.
+        let mut g = game_with(MapKind::Four, Visibility::Dark, [true; 4]);
+        let from = g.b.node(1, 1, 3);
+        let to = 120u32;
+        assert!(g.b.is_engineer_only_move(from, to));
+        g.force_place(1, from, ENG);
+        g.turn = 1;
+        let mv = g
+            .moves_for(1)
+            .into_iter()
+            .find(|m| m.from == from && m.to == to)
+            .expect("east engineer can turn into the centre");
+        g.apply(mv);
+        // Fill nothing else: the determinization only has to lock this node.
+        let mut rng = Rng::new(5);
+        for _ in 0..40 {
+            let d = g.determinize_deaths(2, &mut rng);
+            assert_eq!(d.code[to as usize], ENG, "east turn-maker is an engineer");
         }
     }
 

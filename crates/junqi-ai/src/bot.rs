@@ -147,7 +147,10 @@ pub struct PimcBot {
     pub defensive_layout: bool,
     /// Use fight results to bound the rank of enemy survivors.
     pub bounds: bool,
-    /// Remove pieces known to have died from the enemy sampling pool.
+    /// Remove pieces known to have died from the enemy sampling pool. This
+    /// was on by default after a small 200-game experiment, but a 1000-game
+    /// paired retest showed the old hints were noise and the corrected hints
+    /// are slightly negative, so the default is off. Kept for ablations.
     pub deaths: bool,
     /// Infer hidden engineers from railway turns in the move log.
     pub turns: bool,
@@ -200,7 +203,7 @@ impl PimcBot {
             fixed_layout: false,
             defensive_layout: false,
             bounds: true,
-            deaths: true,
+            deaths: false,
             turns: true,
             model: None,
             belief_lr: 1.0,
@@ -395,7 +398,7 @@ impl Bot for PimcBot {
                 seat,
                 &mut self.rng,
                 self.bounds,
-                self.deaths && g.nplayers() == 2,
+                self.deaths,
                 self.turns,
                 prior.as_deref(),
             ));
