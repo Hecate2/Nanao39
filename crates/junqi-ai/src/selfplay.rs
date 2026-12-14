@@ -49,7 +49,7 @@ pub fn play_one(
             Some(m) => m,
             None => break,
         };
-        rows.push((encode(&g, g.teams[seat as usize]), g.teams[seat as usize]));
+        rows.push((encode(&g, g.teams[seat as usize]).to_vec(), g.teams[seat as usize]));
         g.apply(mv);
     }
     let score = |team: u8| -> f32 {

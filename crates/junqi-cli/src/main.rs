@@ -168,6 +168,11 @@ fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = args.first().cloned().unwrap_or_else(|| "help".into());
+    // One game at a time may use every core. The self-play generators already
+    // run many games in parallel, so their bots stay single threaded.
+    if cmd != "value" && cmd != "learn" {
+        junqi_ai::set_default_threads(junqi_ai::selfplay::cores());
+    }
     match cmd.as_str() {
         "bench" => bench(&args),
         "match" => match_pair(&args),

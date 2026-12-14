@@ -124,6 +124,16 @@ pub enum Decide {
     Rank,
 }
 
+/// Threads a new `PimcBot` starts with. One game on a many-core machine sets
+/// this once at startup; a self-play worker keeps it at 1.
+pub static DEFAULT_THREADS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(1);
+
+/// Set the thread count that every bot created afterwards will use.
+pub fn set_default_threads(n: usize) {
+    DEFAULT_THREADS.store(n.max(1), std::sync::atomic::Ordering::Relaxed);
+}
+
 pub struct PimcBot {
     pub w: Weights,
     pub depth: u32,
@@ -154,6 +164,9 @@ pub struct PimcBot {
     pub belief_conf: f32,
     /// How many opening layouts to sample before keeping the best.
     pub layout_tries: u32,
+    /// Threads used to score the samples of one move. 1 keeps the bot tiny;
+    /// a single game on a many-core machine should raise it.
+    pub threads: usize,
     pub rng: Rng,
 }
 
@@ -176,9 +189,46 @@ impl PimcBot {
             belief_lr: 1.0,
             belief_conf: 0.0,
             layout_tries: 5,
+            threads: DEFAULT_THREADS.load(std::sync::atomic::Ordering::Relaxed),
             rng: Rng::new(seed),
         }
     }
+}
+
+/// Score every root move in one sampled world. Anything that is not passed in
+/// is read from the sample, so this can run on any thread.
+fn score_sample(
+    det: &Game,
+    seat: u8,
+    team: u8,
+    moves: &[Mv],
+    leaf: &Leaf,
+    depth: u32,
+    quiet: bool,
+) -> Vec<f32> {
+    let mut scores = Vec::with_capacity(moves.len());
+    for &mv in moves {
+        let mut c = det.clone_light();
+        c.turn = seat;
+        c.apply(mv);
+        // Every root move gets a full window: averaging *bounds* over samples
+        // misranks moves. PVS stays inside the tree.
+        let v = if depth <= 1 {
+            leaf.value(&c, team)
+        } else {
+            search(
+                &mut c,
+                depth - 1,
+                f32::NEG_INFINITY,
+                f32::INFINITY,
+                team,
+                leaf,
+                quiet,
+            )
+        };
+        scores.push(v - shuffle_penalty(det, seat, mv));
+    }
+    scores
 }
 
 impl PimcBot {
@@ -232,62 +282,90 @@ impl Bot for PimcBot {
         let team = g.teams[seat as usize];
         let n = moves.len();
         let samples = self.samples.max(1);
-        let mut total = vec![0.0f32; n];
-        let mut votes = vec![0u32; n];
-        let mut ranks = vec![0.0f32; n];
-        let mut order: Vec<usize> = (0..n).collect();
+        let depth = self.depth;
+        let quiet = self.quiet;
+        let decide = self.decide;
+        // 1. Determinize up front. This is serial on purpose: the rng stream of
+        // the bot must not depend on how the work is spread over threads.
+        let mut dets: Vec<Game> = Vec::with_capacity(samples as usize);
         for _ in 0..samples {
             let prior = self.prior_table(g, seat);
-            let det = g.determinize_biased(
+            dets.push(g.determinize_biased(
                 seat,
                 &mut self.rng,
                 self.bounds,
                 self.deaths && g.nplayers() == 2,
                 self.turns,
                 prior.as_deref(),
-            );
-            let mut scores = vec![0.0f32; n];
-            for (i, &mv) in moves.iter().enumerate() {
-                let mut c = det.clone_light();
-                c.turn = seat;
-                c.apply(mv);
-                // Every root move gets a full window: averaging *bounds* over
-                // samples misranks moves. PVS stays inside the tree.
-                let leaf = match &self.net {
-                    Some(net) => Leaf::Net(&self.w, net, self.mix),
-                    None => Leaf::Hand(&self.w),
-                };
-                let v = if self.depth <= 1 {
-                    leaf.value(&c, team)
-                } else {
-                    search(
-                        &mut c,
-                        self.depth - 1,
-                        f32::NEG_INFINITY,
-                        f32::INFINITY,
-                        team,
-                        &leaf,
-                        self.quiet,
-                    )
-                };
-                let v = v - shuffle_penalty(g, seat, mv);
-                scores[i] = v;
-                total[i] += v;
-            }
-            match self.decide {
-                Decide::Vote | Decide::Rank => {
-                    order.sort_by(|&a, &b| {
-                        scores[b].partial_cmp(&scores[a]).unwrap_or(std::cmp::Ordering::Equal)
-                    });
-                    votes[order[0]] += 1;
-                    for (r, &i) in order.iter().enumerate() {
-                        ranks[i] += (n - r) as f32;
+            ));
+        }
+        // 2. Score every sample. The samples are independent, so this is the
+        // one place where one move can use all cores.
+        let leaf = match &self.net {
+            Some(net) => Leaf::Net(&self.w, net, self.mix),
+            None => Leaf::Hand(&self.w),
+        };
+        let all: Vec<Vec<f32>> = {
+            let nth = self.threads.clamp(1, samples as usize);
+            if nth <= 1 {
+                dets.iter()
+                    .map(|d| score_sample(d, seat, team, &moves, &leaf, depth, quiet))
+                    .collect()
+            } else {
+                let per = (samples as usize).div_ceil(nth);
+                std::thread::scope(|sc| {
+                    let mut hs = Vec::new();
+                    for t in 0..nth {
+                        let lo = t * per;
+                        let hi = ((t + 1) * per).min(samples as usize);
+                        if lo >= hi {
+                            continue;
+                        }
+                        let dets = &dets;
+                        let moves = &moves;
+                        let leaf = &leaf;
+                        hs.push((
+                            lo,
+                            sc.spawn(move || {
+                                dets[lo..hi]
+                                    .iter()
+                                    .map(|d| score_sample(d, seat, team, moves, leaf, depth, quiet))
+                                    .collect::<Vec<_>>()
+                            }),
+                        ));
                     }
+                    let mut out: Vec<Vec<f32>> = vec![Vec::new(); samples as usize];
+                    for (lo, h) in hs {
+                        for (k, s) in h.join().expect("sample thread").into_iter().enumerate() {
+                            out[lo + k] = s;
+                        }
+                    }
+                    out
+                })
+            }
+        };
+        // 3. Turn per sample scores into the final ranking.
+        let mut total = vec![0.0f32; n];
+        let mut votes = vec![0u32; n];
+        let mut ranks = vec![0.0f32; n];
+        let mut order: Vec<usize> = (0..n).collect();
+        for scores in &all {
+            for i in 0..n {
+                total[i] += scores[i];
+            }
+            if matches!(decide, Decide::Vote | Decide::Rank) {
+                order.sort_by(|&a, &b| {
+                    scores[b]
+                        .partial_cmp(&scores[a])
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                votes[order[0]] += 1;
+                for (r, &i) in order.iter().enumerate() {
+                    ranks[i] += (n - r) as f32;
                 }
-                Decide::Mean => {}
             }
         }
-        let key = |i: usize| match self.decide {
+        let key = |i: usize| match decide {
             Decide::Mean => total[i],
             Decide::Vote => votes[i] as f32,
             Decide::Rank => ranks[i],

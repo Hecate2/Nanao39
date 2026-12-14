@@ -38,8 +38,9 @@ fn group_counts(g: &Game, team: u8) -> ([f32; 3 * NUM_CODES], usize) {
 }
 
 /// Encode the position from `team`'s point of view. Values are small numbers.
-pub fn encode(g: &Game, team: u8) -> Vec<f32> {
-    let mut x = vec![0.0f32; NIN];
+pub fn encode(g: &Game, team: u8) -> [f32; NIN] {
+    // A fixed array: this runs at every search leaf, so no heap allocation.
+    let mut x = [0.0f32; NIN];
     let (counts, visible_kinds) = group_counts(g, team);
     for i in 0..3 * NUM_CODES {
         x[i] = counts[i] / 25.0;

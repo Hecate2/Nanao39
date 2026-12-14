@@ -11,7 +11,7 @@ pub mod selfplay;
 pub mod search;
 
 pub use arena::{match_bots, play_game, GameResult, MatchStats};
-pub use bot::{layout_score, Bot, Decide, GreedyBot, PimcBot, RandomBot};
+pub use bot::{layout_score, set_default_threads, Bot, Decide, GreedyBot, PimcBot, RandomBot};
 pub use eval::{eval, quick_value, terms, Terms, Weights};
 pub use explain::{explain, Explain};
 pub use net::Net;
