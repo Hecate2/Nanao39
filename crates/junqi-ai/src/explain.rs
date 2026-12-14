@@ -22,24 +22,29 @@ pub struct Explain {
     pub target_rank_floor: u8,
     /// Samples where the move ends the game in our favour.
     pub wins: u32,
+    /// What the samples put on an unknown enemy square we move into, and how
+    /// often. This is where "it could be a bomb" becomes visible.
+    pub target_codes: Vec<(u8, u32)>,
+    /// Enemy replies that eat the moved piece: (from, to, count).
+    pub replies: Vec<(u32, u32, u32)>,
 }
 
 /// Can an enemy piece take the piece we just moved to `node`? Only the moved
 /// piece counts: counting *any* enemy capture on the board made every quiet
-/// move look like it "gets eaten next move".
-fn reply_takes(g: &Game, team: u8, node: u32, mine: u8) -> bool {
+/// move look like it "gets eaten next move". Returns the first such reply.
+fn reply_takes(g: &Game, team: u8, node: u32, mine: u8) -> Option<(u32, u32)> {
     if g.status != Status::Playing || g.code[node as usize] != mine {
-        return false;
+        return None;
     }
     for p in 0..4u8 {
         if !g.seats[p as usize] || !g.alive[p as usize] || g.teams[p as usize] == team {
             continue;
         }
-        if g.moves_for(p).iter().any(|m| m.to == node) {
-            return true;
+        if let Some(m) = g.moves_for(p).into_iter().find(|m| m.to == node) {
+            return Some((m.from, m.to));
         }
     }
-    false
+    None
 }
 
 pub fn explain(
@@ -66,6 +71,8 @@ pub fn explain(
             0
         },
         wins: 0,
+        target_codes: Vec::new(),
+        replies: Vec::new(),
     };
     let add = |list: &mut Vec<(u8, u32)>, c: u8| {
         if let Some(e) = list.iter_mut().find(|(x, _)| *x == c) {
@@ -74,8 +81,16 @@ pub fn explain(
             list.push((c, 1));
         }
     };
+    let enemy_target = g.owner[mv.to as usize] != NOBODY
+        && g.teams[g.owner[mv.to as usize] as usize] != team;
     for _ in 0..samples {
         let det = g.determinize_with(seat, rng, true);
+        if enemy_target {
+            let c = det.code[mv.to as usize];
+            if c != EMPTY {
+                add(&mut out.target_codes, c);
+            }
+        }
         let before = terms(&det, team, w);
         let mut c = det.clone_light();
         c.turn = seat;
@@ -100,8 +115,13 @@ pub fn explain(
             out.quiet += 1;
         }
         let mine = g.code[mv.from as usize];
-        if reply_takes(&c, team, mv.to, mine) {
+        if let Some((from, to)) = reply_takes(&c, team, mv.to, mine) {
             add(&mut out.losses, mine);
+            if let Some(e) = out.replies.iter_mut().find(|(f, t, _)| *f == from && *t == to) {
+                e.2 += 1;
+            } else {
+                out.replies.push((from, to, 1));
+            }
         }
     }
     out
@@ -131,6 +151,29 @@ impl Explain {
                 NAMES[rank_name_index(self.target_rank_floor)]
             ));
         }
+        let mut codes: Vec<&(u8, u32)> = self.target_codes.iter().collect();
+        codes.sort_by(|a, b| b.1.cmp(&a.1));
+        if !codes.is_empty() {
+            let seen: u32 = self.target_codes.iter().map(|x| x.1).sum();
+            let mut s = String::from("目标格在采样里是：");
+            let mut rest = seen;
+            for (i, (c, k)) in codes.iter().take(2).enumerate() {
+                if i > 0 {
+                    s.push_str("、");
+                }
+                s.push_str(&format!("{} {}/{}", NAMES[*c as usize], k, seen));
+                rest -= *k;
+            }
+            if rest > 0 {
+                s.push_str(&format!("、其它 {}/{}", rest, seen));
+            }
+            v.push(s);
+        }
+        let mut rep: Vec<&(u32, u32, u32)> = self.replies.iter().collect();
+        rep.sort_by(|a, b| b.2.cmp(&a.2));
+        if let Some((from, to, k)) = rep.first() {
+            v.push(format!("常见反击：从 {} 到 {}（{} 个采样）", from, to, k));
+        }
         if self.quiet == n {
             v.push("不接触对方：纯粹的位置调整".to_string());
         }
@@ -148,6 +191,36 @@ impl Explain {
             }
         }
         v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn says_what_the_samples_put_on_the_target() {
+        let b = Arc::new(Board::new(MapKind::Two));
+        let mut g = Game::with_seats(b, Visibility::Dark, [true, false, true, false]);
+        let ours = g.b.node(2, 5, 1);
+        let theirs = g.b.node(2, 5, 2);
+        g.force_place(0, ours, CIC);
+        g.force_place(2, theirs, BOMB);
+        g.turn = 0;
+        let mv = Mv {
+            from: ours,
+            to: theirs,
+        };
+        let mut rng = Rng::new(3);
+        let ex = explain(&g, 0, mv, &Weights::default(), 6, &mut rng);
+        let seen: u32 = ex.target_codes.iter().map(|x| x.1).sum();
+        assert_eq!(seen, 6, "every sample puts a piece on an enemy square");
+        let lines = ex.lines();
+        assert!(!lines.is_empty());
+        for l in &lines {
+            println!("{}", l);
+        }
     }
 }
 
