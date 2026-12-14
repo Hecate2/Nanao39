@@ -6,7 +6,8 @@ use junqi_core::*;
 
 use crate::belief::{features, BeliefModel};
 use crate::eval::{eval, Weights};
-use crate::search::search;
+use crate::net::Net;
+use crate::search::{search, Leaf};
 
 /// Small penalty for undoing the seat's own previous move. Without it the
 /// bots happily shuffle one piece and games end in draws.
@@ -136,6 +137,9 @@ pub struct PimcBot {
     pub defensive_layout: bool,
     /// Use fight results to bound the rank of enemy survivors.
     pub bounds: bool,
+    /// Learned value network for the leaves, and how much to trust it.
+    pub net: Option<Net>,
+    pub mix: f32,
     /// Remove pieces known to have died from the enemy sampling pool.
     pub deaths: bool,
     /// Infer hidden engineers from railway turns in the move log.
@@ -164,6 +168,8 @@ impl PimcBot {
             fixed_layout: false,
             defensive_layout: false,
             bounds: true,
+            net: None,
+            mix: 0.5,
             deaths: true,
             turns: true,
             model: None,
@@ -247,8 +253,12 @@ impl Bot for PimcBot {
                 c.apply(mv);
                 // Every root move gets a full window: averaging *bounds* over
                 // samples misranks moves. PVS stays inside the tree.
+                let leaf = match &self.net {
+                    Some(net) => Leaf::Net(&self.w, net, self.mix),
+                    None => Leaf::Hand(&self.w),
+                };
                 let v = if self.depth <= 1 {
-                    eval(&c, team, &self.w)
+                    leaf.value(&c, team)
                 } else {
                     search(
                         &mut c,
@@ -256,7 +266,7 @@ impl Bot for PimcBot {
                         f32::NEG_INFINITY,
                         f32::INFINITY,
                         team,
-                        &self.w,
+                        &leaf,
                         self.quiet,
                     )
                 };
