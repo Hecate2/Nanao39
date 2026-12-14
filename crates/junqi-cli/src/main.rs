@@ -227,6 +227,17 @@ fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
             b.defensive_mix = 0.75;
             Box::new(b)
         }
+        // Flag-race evaluation: material that can reach a flag in <=3 moves.
+        "pimc2r" => {
+            let mut w = Weights::default();
+            w.race = 0.01;
+            Box::new(PimcBot::new(seed, w, 2, 4))
+        }
+        "pimc2r3" => {
+            let mut w = Weights::default();
+            w.race = 0.03;
+            Box::new(PimcBot::new(seed, w, 2, 4))
+        }
         // Endgame depth extension: (max hidden enemies, depth).
         "pimc2e3" => {
             let mut b = PimcBot::new(seed, w, 2, 4);

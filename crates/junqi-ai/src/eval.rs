@@ -30,6 +30,11 @@ pub struct Weights {
     pub cic_safe: f32,
     /// Extra value for a mine once the enemy can no longer clear mines.
     pub mine_lock: f32,
+    /// Scale of the flag-race term: material that can reach a flag within
+    /// three moves. 0 disables it. A 2-ply search only notices a raider once
+    /// it is already adjacent, while more than 80% of games end by flag
+    /// capture, so this is the one strategic feature the search cannot see.
+    pub race: f32,
 }
 
 impl Default for Weights {
@@ -49,6 +54,7 @@ impl Default for Weights {
             bomb_big: 0.0,
             cic_safe: 0.0,
             mine_lock: 0.0,
+            race: 0.0,
         }
     }
 }
@@ -388,6 +394,39 @@ pub fn terms(g: &Game, team: u8, w: &Weights) -> Terms {
                         out.flag -= sign * w.flag_danger;
                     }
                 }
+            }
+        }
+    }
+    // Flag race: worth of the material that can reach a flag within three
+    // moves. The search is too shallow to see a raid forming, and the static
+    // position term rewards advancing without knowing *where* the flags are.
+    if w.race > 0.0 {
+        for i in 0..g.b.n {
+            if g.code[i] != FLAG || g.owner[i] == NOBODY {
+                continue;
+            }
+            let p = g.owner[i];
+            let ord = g.b.hq_of[i];
+            if ord < 0 {
+                continue;
+            }
+            let mut press = 0.0;
+            for &j in &g.b.hq_zone[ord as usize] {
+                let j = j as usize;
+                let c = g.code[j];
+                if c == EMPTY || c == FLAG || c == MINE || g.owner[j] == NOBODY {
+                    continue;
+                }
+                if g.teams[g.owner[j] as usize] == g.teams[p as usize] {
+                    continue;
+                }
+                let d = g.b.hq_dist[ord as usize][j] as f32;
+                press += w.mat[c as usize] * (4.0 - d) * w.race;
+            }
+            if g.teams[p as usize] == team {
+                out.flag -= press;
+            } else {
+                out.flag += press;
             }
         }
     }

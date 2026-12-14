@@ -91,6 +91,16 @@ pub struct Board {
     pub setup: [Vec<u32>; 4],
     pub hq: [Vec<u32>; 4],
     pub front: [Vec<u32>; 4],
+    /// Every headquarters node, in camp order.
+    pub hqs: Vec<u32>,
+    /// Index into `hqs`, or -1.
+    pub hq_of: [i8; MAX_NODES],
+    /// `hq_dist[o][n]`: moves from headquarters `o` to node `n` over road and
+    /// railway edges, ignoring occupancy. `u16::MAX` when unreachable. Only a
+    /// guide (blocking is ignored), used by the flag-race term.
+    pub hq_dist: Vec<[u16; MAX_NODES]>,
+    /// Nodes within three moves of each headquarters, excluding the HQs.
+    pub hq_zone: Vec<Vec<u32>>,
 }
 
 /// Local (row 1..6, column 1..5) to global grid coordinates.
@@ -131,6 +141,10 @@ impl Board {
             setup: from_fn(|_| Vec::new()),
             hq: from_fn(|_| Vec::new()),
             front: from_fn(|_| Vec::new()),
+            hqs: Vec::new(),
+            hq_of: [-1; MAX_NODES],
+            hq_dist: Vec::new(),
+            hq_zone: Vec::new(),
         };
         match kind {
             MapKind::Four => b.build_four(),
@@ -358,6 +372,36 @@ impl Board {
                     }
                 }
             }
+        }
+        // Distances from every headquarters. A heuristic guide only: it
+        // ignores blocking and the engineer-only turns that the real move
+        // generator enforces.
+        for camp in 0..4usize {
+            self.hqs.extend(self.hq[camp].iter().copied());
+        }
+        for (ord, &h) in self.hqs.iter().enumerate() {
+            self.hq_of[h as usize] = ord as i8;
+            let mut dist = [u16::MAX; MAX_NODES];
+            dist[h as usize] = 0;
+            let mut queue = std::collections::VecDeque::from([h]);
+            while let Some(cur) = queue.pop_front() {
+                let d = dist[cur as usize] + 1;
+                for &nb in self.road[cur as usize]
+                    .iter()
+                    .chain(self.rail[cur as usize].iter())
+                {
+                    if dist[nb as usize] > d {
+                        dist[nb as usize] = d;
+                        queue.push_back(nb);
+                    }
+                }
+            }
+            let zone = (0..self.n)
+                .filter(|&i| dist[i] <= 3 && dist[i] > 0)
+                .map(|i| i as u32)
+                .collect();
+            self.hq_dist.push(dist);
+            self.hq_zone.push(zone);
         }
     }
 
