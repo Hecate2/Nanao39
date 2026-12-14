@@ -151,6 +151,9 @@ pub struct PimcBot {
     /// two-player map, so the default keeps it at 2.
     pub depth_four: u32,
     pub samples: u32,
+    /// Samples on the four-player map (0 = use `samples`). Same reason as
+    /// `depth_four`.
+    pub samples_four: u32,
     pub decide: Decide,
     /// Search captures beyond the depth limit (see `search::quiesce`).
     pub quiet: bool,
@@ -262,6 +265,7 @@ impl PimcBot {
             depth,
             depth_four: 0,
             samples,
+            samples_four: 0,
             decide: Decide::Mean,
             quiet: true,
             fixed_layout: false,
@@ -529,7 +533,10 @@ impl Bot for PimcBot {
         }
         let team = g.teams[seat as usize];
         let n = moves.len();
-        let samples = self.samples.max(1);
+        let mut samples = self.samples.max(1);
+        if self.samples_four > 0 && g.b.kind == MapKind::Four {
+            samples = self.samples_four;
+        }
         // Deeper search once the enemies are mostly revealed. In the endgame
         // the hidden-information pathologies that make depth useless (and the
         // sampled world almost identical across samples) are gone, while flag

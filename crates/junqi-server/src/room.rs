@@ -171,8 +171,9 @@ impl Room {
             // factor, so it keeps depth 2 there to stay interactive.
             "hard" => Box::new(PimcBot::new(seed, w, 2, 4)),
             "master" => {
-                let mut b = PimcBot::new(seed, w, 3, 4);
+                let mut b = PimcBot::new(seed, w, 3, 8);
                 b.depth_four = 2;
+                b.samples_four = 4;
                 Box::new(b)
             }
             _ => Box::new(PimcBot::new(seed, w, 2, 4)),

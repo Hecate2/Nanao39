@@ -78,13 +78,15 @@ fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
         "pimc1" => Box::new(PimcBot::new(seed, w, 1, 4)),
         "pimc2" => Box::new(PimcBot::new(seed, w, 2, 4)),
         "pimc3" => Box::new(PimcBot::new(seed, w, 3, 2)),
-        // Canonical default: depth 3 with 4 samples on the two-player map and
-        // depth 2 on the four-player one. `pimc3s4` is the same thing without
-        // the map override, `pimc2` is the old default (kept as the reference
-        // every ablation in docs/AI.md is measured against).
+        // Canonical default: depth 3 with 8 samples on the two-player map and
+        // depth 2 with 4 on the four-player one (it has twice the branching
+        // factor). `pimc3s8` is the same without the map override; `pimc2` is
+        // the old default, kept as the reference every ablation in docs/AI.md
+        // is measured against.
         "pimc" => {
-            let mut b = PimcBot::new(seed, w, 3, 4);
+            let mut b = PimcBot::new(seed, w, 3, 8);
             b.depth_four = 2;
+            b.samples_four = 4;
             Box::new(b)
         }
         // Information-set search (one decision per belief set, see isset.rs).
