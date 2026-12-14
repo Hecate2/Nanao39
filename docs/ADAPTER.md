@@ -18,7 +18,7 @@
 | `set_layout` | `seat`, `layout` | 已放置数量 |
 | `legal` | `seat` | `[[from,to],...]` |
 | `move` | `seat`, `from`, `to` | `result` + 新状态 |
-| `genmove` | `seat`, `bot`: `random`/`greedy`/`pimc1`/`pimc2`/`pimc3`/`mcts` | 走法与耗时 |
+| `genmove` | `seat`, `bot`: `random`/`greedy`/`pimc1`/`pimc2`/`pimc3` | 走法与耗时 |
 | `advice` | 同 `genmove` | 同上（建议模式下用） |
 | `state` | `viewer` | 该视角能看到的状态 |
 | `eval` | `team` | 评估分 |

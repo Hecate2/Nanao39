@@ -41,30 +41,6 @@ fn model_bot(seed: u64, strength: f32, conf: f32, depth: u32, samples: u32) -> B
 fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
     let w = Weights::default();
     match kind {
-        "net" => {
-            let text = std::fs::read_to_string("models/value-net.txt").unwrap_or_default();
-            match Net::load(&text) {
-                Some(net) => {
-                    let mut b = PimcBot::new(seed, w, 2, 4);
-                    b.net = Some(net);
-                    b.mix = 0.6;
-                    Box::new(b)
-                }
-                None => Box::new(PimcBot::new(seed, w, 2, 4)),
-            }
-        }
-        "net1" => {
-            let text = std::fs::read_to_string("models/value-net.txt").unwrap_or_default();
-            match Net::load(&text) {
-                Some(net) => {
-                    let mut b = PimcBot::new(seed, w, 1, 4);
-                    b.net = Some(net);
-                    b.mix = 0.7;
-                    Box::new(b)
-                }
-                None => Box::new(PimcBot::new(seed, w, 1, 4)),
-            }
-        }
         "random" => Box::new(RandomBot::new(seed)),
         "greedy" => Box::new(GreedyBot::new(seed, w)),
         "pimc1" => Box::new(PimcBot::new(seed, w, 1, 4)),
@@ -171,7 +147,7 @@ fn main() {
     // One game at a time may use every core. The self-play generators already
     // run many games in parallel, so their bots stay single threaded.
     if cmd != "value" && cmd != "learn" {
-        junqi_ai::set_default_threads(junqi_ai::selfplay::cores());
+        junqi_ai::set_default_threads(junqi_ai::progress::cores());
     }
     match cmd.as_str() {
         "bench" => bench(&args),
@@ -179,7 +155,6 @@ fn main() {
         "team" => team_match(&args),
         "learn" => learn(&args),
         "why" => why(&args),
-        "value" => value(&args),
         "play" => play(&args),
         "adapter" => adapter::run(),
         _ => {
@@ -189,7 +164,6 @@ fn main() {
             println!("  team   --a BOT --b BOT [--games N] [--vis dark|all]   (four players, two teams)");
             println!("  learn  [--games N] [--epochs N] [--lr X] [--map two|four]  (train hidden-piece beliefs)");
             println!("  why    [--games N] [--bot BOT] [--map two|four]   (describe what the engine does)");
-            println!("  value  [--games N] [--threads T] [--epochs E] [--out net.txt]   (self taught value net)");
             println!("  play   [--map two|four] [--vis dark|all] [--seat 0|2] [--bot pimc2]");
             println!("  adapter   JSON line protocol on stdin/stdout (see docs/ADAPTER.md)");
         }
@@ -316,9 +290,11 @@ fn learn(args: &[String]) {
         "learn map={} games={} epochs={} lr={} depth={} samples={}",
         cfg.map.name(), cfg.games, cfg.epochs, cfg.lr, cfg.depth, cfg.samples
     );
-    let (model, samples) = learn_belief(&cfg, |log| {
+    let path = arg(args, "--out", "models/belief.txt");
+    let mut bar = ProgressBar::new(cfg.games as u64, "learn games");
+    let (model, samples) = learn_belief_to(&cfg, Some(&path), |log| {
         if log.epoch == 0 {
-            println!("  played {:>4} games, {:>6} labeled samples", log.game, log.samples);
+            bar.set(log.game as u64);
         } else {
             println!(
                 "  epoch {:>3}  loss {:.4}  acc {:.3}",
@@ -326,6 +302,7 @@ fn learn(args: &[String]) {
             );
         }
     });
+    bar.finish();
     // Baseline: always guess the most frequent surviving code.
     let mut counts = [0u32; NUM_CODES];
     for s in &samples {
@@ -346,7 +323,6 @@ fn learn(args: &[String]) {
         base_acc,
         model.trained
     );
-    let path = arg(args, "--out", "belief.txt");
     if std::fs::write(&path, model.save()).is_ok() {
         println!("saved model to {}", path);
     }
@@ -470,97 +446,6 @@ fn why(args: &[String]) {
         let s: u32 = first_blood.iter().sum();
         println!("  首次吃子的手数  {:.1}", s as f32 / first_blood.len() as f32);
     }
-}
-
-/// Self play, then fit the value network on the results. Pure self taught.
-fn value(args: &[String]) {
-    let games: u32 = num(args, "--games", 400);
-    let default_threads = junqi_ai::selfplay::cores().saturating_sub(1).max(1);
-    let threads: usize = num(args, "--threads", default_threads as u32) as usize;
-    let depth: u32 = num(args, "--depth", 2);
-    let samples: u32 = num(args, "--samples", 2);
-    let epochs: u32 = num(args, "--epochs", 12);
-    let lr: f32 = num(args, "--lr", 0.02);
-    let map = MapKind::parse(&arg(args, "--map", "two")).expect("bad map");
-    let out = arg(args, "--out", "models/value-net.txt");
-    let seed: u64 = num(args, "--seed", 7u64);
-    let w = Weights::default();
-    let t0 = std::time::Instant::now();
-    println!(
-        "self play: {} games, depth {}, samples {}, {} threads",
-        games, depth, samples, threads
-    );
-    let mut gen_bar = ProgressBar::new(games as u64, "self play");
-    let data = junqi_ai::selfplay::generate_with(
-        map,
-        &w,
-        depth,
-        samples,
-        games,
-        threads,
-        seed,
-        400,
-        |n| gen_bar.add(n as u64),
-    );
-    gen_bar.finish();
-    let secs = t0.elapsed().as_secs_f32();
-    let wins = data.iter().filter(|s| s.y > 0.0).count();
-    let draws = data.iter().filter(|s| s.y == 0.0).count();
-    println!(
-        "  {} samples in {:.0} s ({:.0}/s): win {} draw {} loss {}",
-        data.len(),
-        secs,
-        data.len() as f32 / secs.max(0.1),
-        wins,
-        draws,
-        data.len() - wins - draws
-    );
-    let split = data.len() * 9 / 10;
-    let mut train: Vec<(Vec<f32>, f32)> =
-        data[..split].iter().map(|s| (s.x.clone(), s.y)).collect();
-    let test: Vec<(Vec<f32>, f32)> = data[split..]
-        .iter()
-        .map(|s| (s.x.clone(), s.y))
-        .collect();
-    let mut net = match std::fs::read_to_string(&out) {
-        Ok(t) => Net::load(&t).unwrap_or_default(),
-        Err(_) => Net::default(),
-    };
-    let mut fit_bar = ProgressBar::new(epochs as u64, "fit");
-    let mut rate = lr;
-    let mut loss = 0.0;
-    for e in 0..epochs {
-        loss = net.fit(&mut train, 1, rate, 1.0, seed + e as u64);
-        rate *= 0.97;
-        fit_bar.add(1);
-        // Checkpoint after every pass: a long run can be stopped any time.
-        let _ = std::fs::write(&out, net.save());
-    }
-    fit_bar.finish();
-    let mean = |set: &[(Vec<f32>, f32)]| -> (f32, f32) {
-        if set.is_empty() {
-            return (0.0, 0.0);
-        }
-        let mut err = 0.0;
-        let mut acc = 0.0;
-        for (x, y) in set {
-            let p = net.predict(x);
-            err += (p - y) * (p - y);
-            if (p > 0.0) == (*y > 0.0) {
-                acc += 1.0;
-            }
-        }
-        (err / set.len() as f32, acc / set.len() as f32)
-    };
-    let (te, ta) = mean(&test);
-    let (tre, tra) = mean(&train.iter().map(|(x, y)| (x.clone(), *y)).collect::<Vec<_>>());
-    println!(
-        "train loss {:.3} sign acc {:.3} | test loss {:.3} sign acc {:.3}",
-        tre, tra, te, ta
-    );
-    println!("  final loss {:.4}", loss);
-    std::fs::write(&out, net.save()).expect("write net");
-    println!("saved {}", out);
 }
 
 fn play(args: &[String]) {

@@ -79,3 +79,10 @@ impl Bar {
         let _ = err.flush();
     }
 }
+
+/// Number of cores this machine gives us. Default for every parallel job.
+pub fn cores() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+}

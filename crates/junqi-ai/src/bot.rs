@@ -6,8 +6,7 @@ use junqi_core::*;
 
 use crate::belief::{features, BeliefModel};
 use crate::eval::{eval, Weights};
-use crate::net::Net;
-use crate::search::{search, Leaf};
+use crate::search::search;
 
 /// Small penalty for undoing the seat's own previous move. Without it the
 /// bots happily shuffle one piece and games end in draws.
@@ -147,9 +146,6 @@ pub struct PimcBot {
     pub defensive_layout: bool,
     /// Use fight results to bound the rank of enemy survivors.
     pub bounds: bool,
-    /// Learned value network for the leaves, and how much to trust it.
-    pub net: Option<Net>,
-    pub mix: f32,
     /// Remove pieces known to have died from the enemy sampling pool.
     pub deaths: bool,
     /// Infer hidden engineers from railway turns in the move log.
@@ -181,8 +177,6 @@ impl PimcBot {
             fixed_layout: false,
             defensive_layout: false,
             bounds: true,
-            net: None,
-            mix: 0.5,
             deaths: true,
             turns: true,
             model: None,
@@ -202,7 +196,7 @@ fn score_sample(
     seat: u8,
     team: u8,
     moves: &[Mv],
-    leaf: &Leaf,
+    w: &Weights,
     depth: u32,
     quiet: bool,
 ) -> Vec<f32> {
@@ -214,7 +208,7 @@ fn score_sample(
         // Every root move gets a full window: averaging *bounds* over samples
         // misranks moves. PVS stays inside the tree.
         let v = if depth <= 1 {
-            leaf.value(&c, team)
+            eval(&c, team, w)
         } else {
             search(
                 &mut c,
@@ -222,7 +216,7 @@ fn score_sample(
                 f32::NEG_INFINITY,
                 f32::INFINITY,
                 team,
-                leaf,
+                w,
                 quiet,
             )
         };
@@ -301,15 +295,12 @@ impl Bot for PimcBot {
         }
         // 2. Score every sample. The samples are independent, so this is the
         // one place where one move can use all cores.
-        let leaf = match &self.net {
-            Some(net) => Leaf::Net(&self.w, net, self.mix),
-            None => Leaf::Hand(&self.w),
-        };
         let all: Vec<Vec<f32>> = {
             let nth = self.threads.clamp(1, samples as usize);
+            let w = &self.w;
             if nth <= 1 {
                 dets.iter()
-                    .map(|d| score_sample(d, seat, team, &moves, &leaf, depth, quiet))
+                    .map(|d| score_sample(d, seat, team, &moves, w, depth, quiet))
                     .collect()
             } else {
                 let per = (samples as usize).div_ceil(nth);
@@ -323,13 +314,12 @@ impl Bot for PimcBot {
                         }
                         let dets = &dets;
                         let moves = &moves;
-                        let leaf = &leaf;
                         hs.push((
                             lo,
                             sc.spawn(move || {
                                 dets[lo..hi]
                                     .iter()
-                                    .map(|d| score_sample(d, seat, team, moves, leaf, depth, quiet))
+                                    .map(|d| score_sample(d, seat, team, moves, w, depth, quiet))
                                     .collect::<Vec<_>>()
                             }),
                         ));

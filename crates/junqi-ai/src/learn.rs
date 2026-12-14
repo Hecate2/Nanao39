@@ -74,6 +74,16 @@ fn accuracy(model: &BeliefModel, xs: &[[f32; NFEAT]], ys: &[u8]) -> f32 {
 /// progress once per epoch. Returns the trained model.
 pub fn learn_belief(
     cfg: &LearnCfg,
+    on_log: impl FnMut(&LearnLog),
+) -> (BeliefModel, Vec<Sample>) {
+    learn_belief_to(cfg, None, on_log)
+}
+
+/// Same, but writes a checkpoint to `save` after every logged epoch, so a long
+/// run can be stopped without losing the work.
+pub fn learn_belief_to(
+    cfg: &LearnCfg,
+    save: Option<&str>,
     mut on_log: impl FnMut(&LearnLog),
 ) -> (BeliefModel, Vec<Sample>) {
     let board = Arc::new(Board::new(cfg.map));
@@ -142,6 +152,9 @@ pub fn learn_belief(
             loss += model.train_step(&bx, &by, cfg.lr);
         }
         acc = accuracy(&model, &xs, &ys);
+        if let Some(path) = save {
+            let _ = std::fs::write(path, model.save());
+        }
         if epoch % 10 == 0 || epoch + 1 == cfg.epochs {
             on_log(&LearnLog {
                 game: cfg.games,
