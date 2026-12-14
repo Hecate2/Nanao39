@@ -38,6 +38,21 @@ fn model_bot(seed: u64, strength: f32, conf: f32, depth: u32, samples: u32) -> B
     Box::new(b)
 }
 
+/// A bot that also loads the belief model, used as the opponent's reader for
+/// concealment: it both uses the model as a prior and penalizes revealing its
+/// own moved pieces to that same model.
+fn conceal_bot(seed: u64, strength: f32, depth: u32, samples: u32) -> Box<dyn Bot> {
+    let mut b = PimcBot::new(seed, Weights::default(), depth, samples);
+    if let Ok(text) = std::fs::read_to_string("models/belief-default.txt") {
+        if let Some(m) = BeliefModel::load(&text) {
+            b.model = Some(std::sync::Arc::new(m));
+            b.belief_lr = 0.0; // don't use the model as a sampling prior
+            b.conceal = strength;
+        }
+    }
+    Box::new(b)
+}
+
 fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
     let w = Weights::default();
     match kind {
@@ -121,6 +136,40 @@ fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
             b.layout_tries = 20;
             Box::new(b)
         }
+        // Layout softmax temperature: unpredictable openings (deception).
+        "pimc2lt10" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.layout_temp = 10.0;
+            Box::new(b)
+        }
+        "pimc2lt30" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.layout_temp = 30.0;
+            Box::new(b)
+        }
+        "pimc2c20" => conceal_bot(seed, 20.0, 2, 4),
+        "pimc2c60" => conceal_bot(seed, 60.0, 2, 4),
+        "pimc2c150" => conceal_bot(seed, 150.0, 2, 4),
+        "pimc2sp05" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.setup_strength = 0.5;
+            Box::new(b)
+        }
+        "pimc2sp10" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.setup_strength = 1.0;
+            Box::new(b)
+        }
+        "pimc2sp20" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.setup_strength = 2.0;
+            Box::new(b)
+        }
+        "pimc2lt80" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.layout_temp = 80.0;
+            Box::new(b)
+        }
         "pimc2b" => model_bot(seed, 1.0, 0.0, 2, 4),
         "pimc2b05" => model_bot(seed, 0.5, 0.0, 2, 4),
         "pimc2b2" => model_bot(seed, 2.0, 0.0, 2, 4),
@@ -134,6 +183,11 @@ fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
         "pimc3h" => {
             let mut b = PimcBot::new(seed, w, 3, 2);
             b.fixed_layout = true;
+            Box::new(b)
+        }
+        "pimc2def" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.defensive_layout = true;
             Box::new(b)
         }
 
@@ -155,6 +209,7 @@ fn main() {
         "team" => team_match(&args),
         "learn" => learn(&args),
         "why" => why(&args),
+        "deception" => deception(&args),
         "play" => play(&args),
         "adapter" => adapter::run(),
         _ => {
@@ -164,6 +219,7 @@ fn main() {
             println!("  team   --a BOT --b BOT [--games N] [--vis dark|all]   (four players, two teams)");
             println!("  learn  [--games N] [--epochs N] [--lr X] [--map two|four]  (train hidden-piece beliefs)");
             println!("  why    [--games N] [--bot BOT] [--map two|four]   (describe what the engine does)");
+            println!("  deception [--games N] [--map two|four]   (measure how predictable each bot's layout is)");
             println!("  play   [--map two|four] [--vis dark|all] [--seat 0|2] [--bot pimc2]");
             println!("  adapter   JSON line protocol on stdin/stdout (see docs/ADAPTER.md)");
         }
@@ -285,6 +341,7 @@ fn learn(args: &[String]) {
         seed: num(args, "--seed", 12345u64),
         map: MapKind::parse(&arg(args, "--map", "two")).expect("bad map"),
         max_ply: 400,
+        checkpoint_every: num(args, "--checkpoint", 20u32),
     };
     println!(
         "learn map={} games={} epochs={} lr={} depth={} samples={}",
@@ -345,6 +402,79 @@ fn accuracy_of(model: &BeliefModel, samples: &[junqi_ai::belief::Sample]) -> f32
         }
     }
     if samples.is_empty() { 0.0 } else { ok as f32 / samples.len() as f32 }
+}
+
+/// Measure how hard each bot's opening layout is to read from position alone.
+/// A lower predictability score means an opponent with a learned position
+/// prior would guess the pieces less well (better concealment/deception).
+fn deception(args: &[String]) {
+    use junqi_ai::setup_prior::SetupPrior;
+    let games: u32 = num(args, "--games", 20);
+    let map = MapKind::parse(&arg(args, "--map", "two")).expect("bad map");
+    let mode = arg(args, "--mode", "moves");
+    let board = Arc::new(Board::new(map));
+    let kinds = [
+        "pimc2", "pimc2def", "pimc2c20", "pimc2c60", "pimc2c150", "greedy",
+    ];
+    if mode == "layout" {
+        // Positional predictability of the opening setup under a fixed scout.
+        let scout = SetupPrior::learn(&board, |b, p, r| junqi_core::heuristic_layout(b, p, r, 1), 300, 1.0);
+        println!("deception(mode=layout) map={} layouts={} (lower = harder to read)", map.name(), games);
+        for kind in kinds {
+            let mut rng = Rng::new(4242);
+            let mut bot = make(kind, 7);
+            let mut sum = 0.0f32;
+            for _ in 0..games {
+                sum += scout.predictability(&board, &bot.layout(&board, 0, &mut rng));
+            }
+            println!("  {:>10}  predictability {:+.4}", kind, sum / games.max(1) as f32);
+        }
+        return;
+    }
+    // mode=moves: how well can a fixed belief-model reader identify a bot's
+    // pieces from their *public behaviour* during self-play? Lower = better
+    // in-play concealment. This is the adversarial "reader vs concealer" test.
+    let reader = std::fs::read_to_string("models/belief-default.txt")
+        .ok()
+        .and_then(|t| BeliefModel::load(&t))
+        .expect("models/belief-default.txt needed for --mode moves");
+    println!("deception(mode=moves) map={} games={} (lower read% = better concealment)", map.name(), games);
+    for kind in kinds {
+        let mut ok = 0usize;
+        let mut total = 0usize;
+        for gi in 0..games {
+            let mut rng = Rng::new(900 + gi as u64);
+            let mut a = make(kind, 11 + gi as u64);
+            let mut b = make(kind, 22 + gi as u64);
+            let mut g = Game::with_seats(board.clone(), Visibility::Dark, [true, false, true, false]);
+            for (n, c) in a.layout(&board, 0, &mut rng) { g.force_place(0, n, c); }
+            for (n, c) in b.layout(&board, 2, &mut rng) { g.force_place(2, n, c); }
+            let mut ply = 0;
+            while g.status == Status::Playing && ply < 300 {
+                ply += 1;
+                let seat = g.turn;
+                let mv = match if seat == 0 { a.choose(&g, 0) } else { b.choose(&g, 2) } {
+                    Some(m) => m, None => break,
+                };
+                let mover = g.owner[mv.from as usize];
+                let truth = g.code[mv.from as usize];
+                g.apply(mv);
+                // After the move, if our piece survived at `to`, ask the reader.
+                if g.owner[mv.to as usize] != mover || truth == FLAG || truth == MINE {
+                    continue;
+                }
+                let f = junqi_ai::features(&g, mover, mv.to);
+                let avail = [1u8; NUM_CODES];
+                let p = reader.posterior(&f, &avail);
+                let mut best = 0usize;
+                for c in 1..NUM_CODES { if p[c] > p[best] { best = c; } }
+                if best == truth as usize { ok += 1; }
+                total += 1;
+            }
+        }
+        let pct = if total == 0 { 0.0 } else { ok as f32 / total as f32 * 100.0 };
+        println!("  {:>10}  read {:.1}%  ({} moves)", kind, pct, total);
+    }
 }
 
 /// Play a few games and describe what the engine does, move by move.

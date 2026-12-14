@@ -7,6 +7,7 @@ use junqi_core::*;
 use crate::belief::{features, BeliefModel};
 use crate::eval::{eval, Weights};
 use crate::search::search;
+use crate::setup_prior::SetupPrior;
 
 /// Small penalty for undoing the seat's own previous move. Without it the
 /// bots happily shuffle one piece and games end in draws.
@@ -158,8 +159,23 @@ pub struct PimcBot {
     /// Filters out weak/noisy predictions, keeping strong reads (a railway
     /// turn, an unmoved back-line piece) that experts actually rely on.
     pub belief_conf: f32,
+    /// Optional prior over where each hidden piece type tends to start,
+    /// learned by sampling the opponent's layout generator.
+    pub setup_prior: Option<Arc<SetupPrior>>,
+    /// If >0 and `setup_prior` is unset, lazily learn one from the opponent's
+    /// default layout generator with this mixture strength (0 = disabled).
+    pub setup_strength: f32,
     /// How many opening layouts to sample before keeping the best.
     pub layout_tries: u32,
+    /// Temperature for sampling among layout candidates. 0 = always take the
+    /// best (deterministic, and thus predictable); higher = softmax sampling
+    /// that keeps a mix of strong layouts so the opponent cannot learn a fixed
+    /// prior. See docs/AI.md (layout/deception experiments).
+    pub layout_temp: f32,
+    /// Concealment weight: penalize moves that make our own moved piece more
+    /// identifiable to an opponent using the belief model (max posterior).
+    /// Requires `model` to be set. 0 = disabled.
+    pub conceal: f32,
     /// Threads used to score the samples of one move. 1 keeps the bot tiny;
     /// a single game on a many-core machine should raise it.
     pub threads: usize,
@@ -182,7 +198,11 @@ impl PimcBot {
             model: None,
             belief_lr: 1.0,
             belief_conf: 0.0,
+            setup_prior: None,
+            setup_strength: 0.0,
             layout_tries: 5,
+            layout_temp: 0.0,
+            conceal: 0.0,
             threads: DEFAULT_THREADS.load(std::sync::atomic::Ordering::Relaxed),
             rng: Rng::new(seed),
         }
@@ -264,6 +284,58 @@ impl PimcBot {
         }
         Some(table)
     }
+
+    /// How much this move reveals our own moved piece to an opponent running
+    /// the belief model. We apply the move to the real game (our own pieces and
+    /// the move log are known to us), then ask the model how confidently it
+    /// could identify the piece now sitting on `mv.to` from public features.
+    /// A sharp posterior = the piece is easy to read = high penalty.
+    fn conceal_penalty(&self, g: &Game, seat: u8, mv: Mv) -> f32 {
+        let model = match &self.model {
+            Some(m) if m.trained && self.conceal > 0.0 => m,
+            _ => return 0.0,
+        };
+        // If the target holds an enemy piece the move is a capture: after it,
+        // our piece (if it survived) sits there. Apply to find out.
+        let mut c = g.clone_light();
+        c.turn = seat;
+        c.apply(mv);
+        let to = mv.to as usize;
+        if c.owner[to] != seat {
+            return 0.0; // our piece died; nothing of ours is exposed
+        }
+        let code = c.code[to];
+        if code == FLAG || code == MINE {
+            return 0.0; // immobile pieces don't reveal via movement
+        }
+        let f = features(&c, seat, mv.to);
+        let avail_all = [1u8; NUM_CODES];
+        let p = model.posterior(&f, &avail_all);
+        // Adversarial target: the probability the reader assigns to this
+        // piece's TRUE identity. Penalize moves that make the reader right.
+        // (Using the posterior peak instead was wrong: a sharp-but-wrong
+        // posterior is good concealment, and the reader is only ~0.44 accurate.)
+        let p_true = p[code as usize];
+        self.conceal * p_true
+    }
+
+    /// Combine the learned belief prior with the setup-position prior into one
+    /// multiplicative table. Either may be absent; both multiply to 1.0 there.
+    fn combined_prior(&self, g: &Game, seat: u8) -> Option<Vec<f32>> {
+        let belief = self.prior_table(g, seat);
+        let setup = self.setup_prior.as_ref().map(|p| p.table(&g.b));
+        match (belief, setup) {
+            (Some(mut a), Some(s)) => {
+                for (i, v) in s.into_iter().enumerate() {
+                    a[i] *= v;
+                }
+                Some(a)
+            }
+            (Some(a), None) => Some(a),
+            (None, Some(s)) => Some(s),
+            (None, None) => None,
+        }
+    }
 }
 
 impl Bot for PimcBot {
@@ -272,6 +344,20 @@ impl Bot for PimcBot {
     }
 
     fn choose(&mut self, g: &Game, seat: u8) -> Option<Mv> {
+        // Lazily learn the opponent's layout habits from the board in use.
+        // Opponent bots default to the flag-defending layout.
+        if self.setup_strength > 0.0 && self.setup_prior.is_none() {
+            let b = g.b.clone();
+            // Default PimcBot.layout() uses heuristic_layout(style 1), so the
+            // prior must model that generator, not defensive_layout.
+            let prior = SetupPrior::learn(
+                &b,
+                |bd, p, r| junqi_core::heuristic_layout(bd, p, r, 1),
+                40,
+                self.setup_strength,
+            );
+            self.setup_prior = Some(Arc::new(prior));
+        }
         let moves = g.moves_for(seat);
         if moves.is_empty() {
             return None;
@@ -282,11 +368,21 @@ impl Bot for PimcBot {
         let depth = self.depth;
         let quiet = self.quiet;
         let decide = self.decide;
+        // Concealment is computed from what *we* know (our pieces, our move
+        // log), so it is identical in every sample: compute it once here.
+        let conceal: Vec<f32> = if self.conceal > 0.0 {
+            moves
+                .iter()
+                .map(|&mv| self.conceal_penalty(g, seat, mv))
+                .collect()
+        } else {
+            vec![0.0; n]
+        };
         // 1. Determinize up front. This is serial on purpose: the rng stream of
         // the bot must not depend on how the work is spread over threads.
         let mut dets: Vec<Game> = Vec::with_capacity(samples as usize);
         for _ in 0..samples {
-            let prior = self.prior_table(g, seat);
+            let prior = self.combined_prior(g, seat);
             dets.push(g.determinize_biased(
                 seat,
                 &mut self.rng,
@@ -359,7 +455,7 @@ impl Bot for PimcBot {
             }
         }
         let key = |i: usize| match decide {
-            Decide::Mean => total[i],
+            Decide::Mean => total[i] - conceal[i],
             Decide::Vote => votes[i] as f32,
             Decide::Rank => ranks[i],
         };
@@ -386,17 +482,41 @@ impl Bot for PimcBot {
                 junqi_core::heuristic_layout(b, seat, rng, 1)
             }
         };
-        let mut best = gen(rng);
-        let mut best_score = layout_score(b, seat, &best, &self.w);
-        for _ in 1..self.layout_tries.max(1) {
+        let tries = self.layout_tries.max(1);
+        let mut cands: Vec<(Vec<(u32, u8)>, f32)> = Vec::with_capacity(tries as usize);
+        for _ in 0..tries {
             let l = gen(rng);
             let s = layout_score(b, seat, &l, &self.w);
-            if s > best_score {
-                best_score = s;
-                best = l;
-            }
+            cands.push((l, s));
         }
-        best
+        if self.layout_temp <= 0.0 {
+            // Deterministic: keep the highest-scored candidate.
+            let mut bi = 0;
+            for i in 1..cands.len() {
+                if cands[i].1 > cands[bi].1 {
+                    bi = i;
+                }
+            }
+            return cands.swap_remove(bi).0;
+        }
+        // Softmax over candidate scores. Scores are in rough "points" units,
+        // so divide by the temperature before exponentiating.
+        let maxs = cands.iter().map(|x| x.1).fold(f32::NEG_INFINITY, f32::max);
+        let weights: Vec<f32> = cands
+            .iter()
+            .map(|x| ((x.1 - maxs) / self.layout_temp).exp())
+            .collect();
+        let total: f32 = weights.iter().sum();
+        let mut pick = rng.unit() * total;
+        let mut bi = cands.len() - 1;
+        for (i, w) in weights.iter().enumerate() {
+            if pick < *w {
+                bi = i;
+                break;
+            }
+            pick -= *w;
+        }
+        cands.swap_remove(bi).0
     }
 }
 

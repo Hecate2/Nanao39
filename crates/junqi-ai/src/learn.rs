@@ -24,6 +24,10 @@ pub struct LearnCfg {
     pub seed: u64,
     pub map: MapKind,
     pub max_ply: u32,
+    /// Write a checkpoint every N epochs (0 = only at the end). Epochs are
+    /// cheap, so writing every one just adds needless I/O; a long run still
+    /// gets resumable checkpoints every N epochs.
+    pub checkpoint_every: u32,
 }
 
 impl Default for LearnCfg {
@@ -37,6 +41,7 @@ impl Default for LearnCfg {
             seed: 12345,
             map: MapKind::Two,
             max_ply: 400,
+            checkpoint_every: 20,
         }
     }
 }
@@ -79,8 +84,8 @@ pub fn learn_belief(
     learn_belief_to(cfg, None, on_log)
 }
 
-/// Same, but writes a checkpoint to `save` after every logged epoch, so a long
-/// run can be stopped without losing the work.
+/// Same, but writes a checkpoint to `save` every `cfg.checkpoint_every` epochs
+/// (and once at the end), so a long run can be stopped without losing much work.
 pub fn learn_belief_to(
     cfg: &LearnCfg,
     save: Option<&str>,
@@ -152,10 +157,13 @@ pub fn learn_belief_to(
             loss += model.train_step(&bx, &by, cfg.lr);
         }
         acc = accuracy(&model, &xs, &ys);
+        let last = epoch + 1 == cfg.epochs;
         if let Some(path) = save {
-            let _ = std::fs::write(path, model.save());
+            if cfg.checkpoint_every > 0 && ((epoch + 1) % cfg.checkpoint_every == 0 || last) {
+                let _ = std::fs::write(path, model.save());
+            }
         }
-        if epoch % 10 == 0 || epoch + 1 == cfg.epochs {
+        if epoch % 10 == 0 || last {
             on_log(&LearnLog {
                 game: cfg.games,
                 samples: xs.len(),
