@@ -176,6 +176,13 @@ pub struct PimcBot {
     /// identifiable to an opponent using the belief model (max posterior).
     /// Requires `model` to be set. 0 = disabled.
     pub conceal: f32,
+    /// Softmax temperature over the aggregated move scores. 0 = deterministic
+    /// argmax; >0 = sample moves proportionally to exp(score/temp), so the same
+    /// information set yields different moves across games. This is DeepNash's
+    /// mixed strategy: being unpredictable prevents an opponent from learning
+    /// and exploiting a fixed reply. The probability is taken over the scores
+    /// averaged over ALL samples (not per-sample) — avoids strategy fusion.
+    pub policy_temp: f32,
     /// Threads used to score the samples of one move. 1 keeps the bot tiny;
     /// a single game on a many-core machine should raise it.
     pub threads: usize,
@@ -203,6 +210,7 @@ impl PimcBot {
             layout_tries: 5,
             layout_temp: 0.0,
             conceal: 0.0,
+            policy_temp: 0.0,
             threads: DEFAULT_THREADS.load(std::sync::atomic::Ordering::Relaxed),
             rng: Rng::new(seed),
         }
@@ -465,6 +473,35 @@ impl Bot for PimcBot {
             if key(i) > bv + 0.001 {
                 bv = key(i);
                 bi = i;
+            }
+        }
+        if self.policy_temp > 0.0 && n > 1 {
+            // Mixed strategy among *near-best* moves only. DeepNash's value
+            // of mixing is unpredictability, not playing bad moves: softmaxing
+            // all scores (measured 0.17-0.38) just throws away strength. Here
+            // only moves within `policy_temp` of the best score are eligible,
+            // each weighted uniformly-ish by score. This keeps a small, strong
+            // set of replies and hides which one we pick.
+            let eligible: Vec<usize> = (0..n)
+                .filter(|&i| bv - key(i) <= self.policy_temp)
+                .collect();
+            if eligible.len() > 1 {
+                let mut weights = Vec::with_capacity(eligible.len());
+                let mut sum = 0.0f32;
+                for &i in &eligible {
+                    let w = ((key(i) - bv) / self.policy_temp).exp(); // in (0,1]
+                    weights.push(w);
+                    sum += w;
+                }
+                if sum > 0.0 {
+                    let mut pick = self.rng.unit() * sum;
+                    for (k, &i) in eligible.iter().enumerate() {
+                        pick -= weights[k];
+                        if pick < 0.0 {
+                            return Some(moves[i]);
+                        }
+                    }
+                }
             }
         }
         Some(moves[bi])

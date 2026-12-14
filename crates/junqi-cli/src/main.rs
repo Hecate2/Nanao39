@@ -147,6 +147,21 @@ fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
             b.layout_temp = 30.0;
             Box::new(b)
         }
+        "pimc2mx10" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.policy_temp = 10.0;
+            Box::new(b)
+        }
+        "pimc2mx40" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.policy_temp = 40.0;
+            Box::new(b)
+        }
+        "pimc2mx120" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.policy_temp = 120.0;
+            Box::new(b)
+        }
         "pimc2c20" => conceal_bot(seed, 20.0, 2, 4),
         "pimc2c60" => conceal_bot(seed, 60.0, 2, 4),
         "pimc2c150" => conceal_bot(seed, 150.0, 2, 4),
