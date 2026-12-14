@@ -346,6 +346,11 @@ fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
         _ => {
             if let Some(rest) = kind.strip_prefix("pimc") {
                 if let Some((d, s)) = rest.split_once('s') {
+                    // `m` = late-move reductions, `w<k>` = root width.
+                    let (s, lmr) = match s.strip_suffix('m') {
+                        Some(s) => (s, true),
+                        None => (s, false),
+                    };
                     let (samples, width) = match s.split_once('w') {
                         Some((s, k)) => (s, k.parse::<usize>().unwrap_or(0)),
                         None => (s, 0),
@@ -353,6 +358,7 @@ fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
                     if let (Ok(depth), Ok(samples)) = (d.parse::<u32>(), samples.parse::<u32>()) {
                         let mut b = PimcBot::new(seed, w, depth.max(1), samples.max(1));
                         b.root_width = width;
+                        b.lmr = lmr;
                         return Box::new(b);
                     }
                 }
@@ -401,6 +407,7 @@ fn main() {
     }
     match cmd.as_str() {
         "bench" => bench(&args),
+        "speed" => speed(&args),
         "match" => match_pair(&args),
         "team" => team_match(&args),
         "learn" => learn(&args),
@@ -422,6 +429,56 @@ fn main() {
             println!("  adapter   JSON line protocol on stdin/stdout (see docs/ADAPTER.md)");
         }
     }
+}
+
+/// Time one decision of a bot on a fixed, reproducible position. Match timing
+/// mixes in how the opponent plays, so it cannot compare two search variants:
+/// this plays the same warm-up moves for every bot and then times the same
+/// decision, which is what a search change should be judged on.
+fn speed(args: &[String]) {
+    let kind = arg(args, "--bot", "pimc");
+    let map = MapKind::parse(&arg(args, "--map", "two")).expect("bad map");
+    let plies: u32 = num(args, "--plies", 24);
+    let reps: u32 = num(args, "--reps", 3);
+    let board = Arc::new(Board::new(map));
+    let mut g = Game::new(board.clone(), Visibility::Dark);
+    for p in 0..4u8 {
+        if !g.seats[p as usize] {
+            continue;
+        }
+        let mut rng = Rng::new(11 + p as u64);
+        for (n, c) in defensive_layout(&board, p, &mut rng) {
+            g.force_place(p, n, c);
+        }
+    }
+    let mut warm = make("greedy", 5);
+    for _ in 0..plies {
+        if g.status != Status::Playing {
+            break;
+        }
+        match warm.choose(&g, g.turn) {
+            Some(m) => {
+                g.apply(m);
+            }
+            None => break,
+        }
+    }
+    let mut bot = make(&kind, 3);
+    let seat = g.turn;
+    let mut best = f64::MAX;
+    for _ in 0..reps.max(1) {
+        let t = std::time::Instant::now();
+        let _ = bot.choose(&g, seat);
+        best = best.min(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    println!(
+        "{:<10} map={} ply={} -> {:.1} ms (best of {})",
+        kind,
+        map.name(),
+        g.ply,
+        best,
+        reps.max(1)
+    );
 }
 
 fn bench(args: &[String]) {

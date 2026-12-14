@@ -5,6 +5,10 @@ use junqi_core::*;
 use crate::eval::{eval, quick_value, Weights};
 
 pub const WIN: f32 = 1.0e6;
+/// Late-move reduction: moves at or after this rank in the ordering are searched
+/// one ply shallower, provided they are quiet and the node is deep enough.
+pub const LMR_FIRST: usize = 3;
+pub const LMR_MIN_DEPTH: u32 = 2;
 /// Extra plies of captures searched at the leaves.
 pub const QUIESCE_DEPTH: u32 = 4;
 
@@ -62,6 +66,7 @@ fn chance_value(
     w: &Weights,
     quiet: bool,
     pools: &Pools,
+    lmr: bool,
 ) -> Option<f32> {
     let to = mv.to as usize;
     let owner = g.owner[to];
@@ -126,6 +131,7 @@ fn chance_value(
                 w,
                 quiet,
                 pools,
+                lmr,
             );
     }
     Some(v)
@@ -142,6 +148,7 @@ pub fn search(
     w: &Weights,
     quiet: bool,
     pools: &Pools,
+    lmr: bool,
 ) -> f32 {
     match g.status {
         Status::Finished { winner } => {
@@ -162,7 +169,7 @@ pub fn search(
         };
     }
     if g.teams[g.turn as usize] != team {
-        return -search(g, depth, -beta0, -alpha0, 1 - team, w, quiet, pools);
+        return -search(g, depth, -beta0, -alpha0, 1 - team, w, quiet, pools, lmr);
     }
     let mut moves = MoveList::new();
     g.gen_into(&mut moves);
@@ -183,7 +190,7 @@ pub fn search(
         // would give the mover knowledge it does not have.
         let hidden = g.code[mv.to as usize] != EMPTY && g.known[mv.to as usize] == EMPTY;
         let chance = if hidden {
-            chance_value(g, mv, depth, team, w, quiet, pools)
+            chance_value(g, mv, depth, team, w, quiet, pools, lmr)
         } else {
             None
         };
@@ -194,13 +201,20 @@ pub fn search(
                 c.apply_silent(mv);
                 // Principal variation search: later moves only get a null
                 // window and are re-searched when they beat the best so far.
+                // Late quiet moves are additionally searched one ply shallower
+                // (LMR): with ~40 legal moves per node, the tail of the move
+                // list is where most nodes are spent, and a quiet move that is
+                // not even among the first few is unlikely to be best.
+                let reduce = lmr && !first && depth >= LMR_MIN_DEPTH && i >= LMR_FIRST
+                    && g.code[mv.to as usize] == EMPTY;
                 let mut v = if first {
-                    search(&mut c, depth - 1, alpha, beta0, team, w, quiet, pools)
+                    search(&mut c, depth - 1, alpha, beta0, team, w, quiet, pools, lmr)
                 } else {
-                    search(&mut c, depth - 1, alpha, alpha + 1.0, team, w, quiet, pools)
+                    let d = if reduce { depth - 2 } else { depth - 1 };
+                    search(&mut c, d, alpha, alpha + 1.0, team, w, quiet, pools, lmr)
                 };
                 if !first && v > alpha && v < beta0 {
-                    v = search(&mut c, depth - 1, alpha, beta0, team, w, quiet, pools);
+                    v = search(&mut c, depth - 1, alpha, beta0, team, w, quiet, pools, lmr);
                 }
                 v
             }

@@ -260,6 +260,10 @@ pub struct PimcBot {
     /// is the cheapest screen that still respects the hidden pieces. Trading
     /// width for depth is a strength decision, so it is measured, not assumed.
     pub root_width: usize,
+    /// Late-move reductions inside the tree (`search::LMR_FIRST`). It changes
+    /// the value of late quiet moves on purpose, so it is an ablation: it has to
+    /// be measured, and the point is to spend the saved time elsewhere.
+    pub lmr: bool,
     pub rng: Rng,
 }
 
@@ -300,6 +304,7 @@ impl PimcBot {
             value_w: 0.0,
             iss_k: 0,
             root_width: 0,
+            lmr: false,
             rng: Rng::new(seed),
         }
     }
@@ -316,6 +321,7 @@ fn score_sample(
     depth: u32,
     quiet: bool,
     pools: &Pools,
+    lmr: bool,
 ) -> Vec<f32> {
     let mut scores = Vec::with_capacity(moves.len());
     for &mv in moves {
@@ -339,6 +345,7 @@ fn score_sample(
                 w,
                 quiet,
                 pools,
+                lmr,
             )
         };
         scores.push(v);
@@ -359,6 +366,7 @@ fn score_samples(
     quiet: bool,
     threads: usize,
     pools: &Pools,
+    lmr: bool,
 ) -> Vec<Vec<f32>> {
     if dets.is_empty() {
         return Vec::new();
@@ -367,7 +375,7 @@ fn score_samples(
     if nth <= 1 {
         return dets
             .iter()
-            .map(|d| score_sample(d, seat, team, moves, w, depth, quiet, pools))
+            .map(|d| score_sample(d, seat, team, moves, w, depth, quiet, pools, lmr))
             .collect();
     }
     let per = dets.len().div_ceil(nth);
@@ -384,7 +392,7 @@ fn score_samples(
                 sc.spawn(move || {
                     dets[lo..hi]
                         .iter()
-                        .map(|d| score_sample(d, seat, team, moves, w, depth, quiet, pools))
+                        .map(|d| score_sample(d, seat, team, moves, w, depth, quiet, pools, lmr))
                         .collect::<Vec<_>>()
                 }),
             ));
@@ -657,6 +665,7 @@ impl Bot for PimcBot {
                 quiet,
                 self.threads,
                 &pools,
+                self.lmr,
             )
         };
         // 3. Turn per sample scores into the final ranking.
