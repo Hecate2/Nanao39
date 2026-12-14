@@ -374,85 +374,6 @@ pub fn layout_score(b: &Board, seat: u8, layout: &[(u32, u8)], w: &Weights) -> f
     s
 }
 
-/// Flat Monte-Carlo with UCB over the root moves and random playouts.
-pub struct MctsBot {
-    pub iters: u32,
-    pub w: Weights,
-    pub rng: Rng,
-}
-
-impl MctsBot {
-    pub fn new(seed: u64, iters: u32, w: Weights) -> MctsBot {
-        MctsBot {
-            iters,
-            w,
-            rng: Rng::new(seed),
-        }
-    }
-}
-
-impl Bot for MctsBot {
-    fn name(&self) -> String {
-        format!("mcts-{}", self.iters)
-    }
-
-    fn choose(&mut self, g: &Game, seat: u8) -> Option<Mv> {
-        let moves = g.moves_for(seat);
-        if moves.is_empty() {
-            return None;
-        }
-        let team = g.teams[seat as usize];
-        let det = g.determinize(seat, &mut self.rng);
-        let n = moves.len();
-        let mut visits = vec![0u32; n];
-        let mut wins = vec![0.0f32; n];
-        let mut total = 0u32;
-        for it in 0..self.iters.max(n as u32) {
-            let i = if (it as usize) < n {
-                it as usize
-            } else {
-                let mut bi = 0;
-                let mut bv = f32::NEG_INFINITY;
-                let ln = ((total as f32) + 1.0).ln();
-                for k in 0..n {
-                    if visits[k] == 0 {
-                        bi = k;
-                        break;
-                    }
-                    let mean = wins[k] / visits[k] as f32;
-                    let v = mean + 0.7 * (ln / visits[k] as f32).sqrt();
-                    if v > bv {
-                        bv = v;
-                        bi = k;
-                    }
-                }
-                bi
-            };
-            let mut c = det.clone_light();
-            c.turn = seat;
-            c.apply(moves[i]);
-            let r = rollout(&mut c, team, &mut self.rng, &self.w);
-            visits[i] += 1;
-            wins[i] += r;
-            total += 1;
-        }
-        let mut bi = 0;
-        let mut bv = f32::NEG_INFINITY;
-        for k in 0..n {
-            let mean = if visits[k] == 0 {
-                f32::NEG_INFINITY
-            } else {
-                wins[k] / visits[k] as f32
-            };
-            if mean > bv {
-                bv = mean;
-                bi = k;
-            }
-        }
-        Some(moves[bi])
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -512,39 +433,5 @@ mod tests {
         g.turn = 0;
         let mut shallow = PimcBot::new(1, Weights::default(), 1, 1);
         assert_eq!(shallow.choose(&g, 0).unwrap().to, plt, "one ply takes it");
-    }
-}
-
-fn rollout(g: &mut Game, team: u8, rng: &mut Rng, w: &Weights) -> f32 {
-    let mut buf = Vec::with_capacity(64);
-    let mut ply = 0;
-    while g.status == Status::Playing && ply < 120 {
-        g.gen_moves(&mut buf);
-        if buf.is_empty() {
-            break;
-        }
-        let mv = buf[rng.below(buf.len() as u32) as usize];
-        g.apply(mv);
-        ply += 1;
-    }
-    match g.status {
-        Status::Finished { winner } => {
-            if winner == team {
-                1.0
-            } else {
-                0.0
-            }
-        }
-        Status::Draw => 0.5,
-        _ => {
-            let v = eval(g, team, w);
-            if v > 300.0 {
-                1.0
-            } else if v < -300.0 {
-                0.0
-            } else {
-                0.5 + v / 600.0
-            }
-        }
     }
 }

@@ -7,7 +7,7 @@
 use std::io::{self, BufRead, Write};
 use std::sync::Arc;
 
-use junqi_ai::{Bot, GreedyBot, MctsBot, PimcBot, RandomBot, Weights};
+use junqi_ai::{Bot, GreedyBot, PimcBot, RandomBot, Weights};
 use junqi_core::json::Json;
 use junqi_core::*;
 
@@ -214,7 +214,6 @@ fn make_bot(kind: &str, seed: u64) -> Box<dyn Bot> {
     match kind {
         "random" => Box::new(RandomBot::new(seed)),
         "greedy" => Box::new(GreedyBot::new(seed, w)),
-        "mcts" => Box::new(MctsBot::new(seed, 200, w)),
         "pimc1" => Box::new(PimcBot::new(seed, w, 1, 4)),
         "pimc3" => Box::new(PimcBot::new(seed, w, 3, 4)),
         _ => Box::new(PimcBot::new(seed, w, 2, 4)),

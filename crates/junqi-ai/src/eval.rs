@@ -53,28 +53,6 @@ impl Default for Weights {
 }
 
 impl Weights {
-    /// Softer versions of the risk terms. The hard values made the bot passive
-    /// in a paired match, so the default sits near zero.
-    pub fn mild() -> Self {
-        Weights {
-            hanging: 0.15,
-            flag_danger: 25.0,
-            eng: 3.0,
-            ..Weights::default()
-        }
-    }
-
-    /// The same material and position values without the newer terms. Used to
-    /// measure what the added terms are worth.
-    pub fn flat() -> Self {
-        Weights {
-            hanging: 0.0,
-            flag_danger: 0.0,
-            eng: 0.0,
-            ..Weights::default()
-        }
-    }
-
     /// Named knobs that hill climbing is allowed to change.
     pub const KNOBS: usize = 20;
 

@@ -67,39 +67,10 @@ fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
         }
         "random" => Box::new(RandomBot::new(seed)),
         "greedy" => Box::new(GreedyBot::new(seed, w)),
-        "mcts" => Box::new(MctsBot::new(seed, 150, w)),
         "pimc1" => Box::new(PimcBot::new(seed, w, 1, 4)),
         "pimc2" => Box::new(PimcBot::new(seed, w, 2, 4)),
         "pimc3" => Box::new(PimcBot::new(seed, w, 3, 2)),
-        "pimc2s8" => Box::new(PimcBot::new(seed, w, 2, 8)),
-        "pimc1d" => {
-            let mut b = PimcBot::new(seed, w, 1, 4);
-            b.defensive_layout = true;
-            Box::new(b)
-        }
-        "pimc2d" => {
-            let mut b = PimcBot::new(seed, w, 2, 4);
-            b.defensive_layout = true;
-            Box::new(b)
-        }
-        "pimc1s16" => Box::new(PimcBot::new(seed, w, 1, 16)),
-        "pimc1s32" => Box::new(PimcBot::new(seed, w, 1, 32)),
-        "pimc1s64" => Box::new(PimcBot::new(seed, w, 1, 64)),
-        "pimc3s6" => Box::new(PimcBot::new(seed, w, 3, 6)),
-        "pimc4s4" => Box::new(PimcBot::new(seed, w, 4, 4)),
         // Ablations, for measuring what each part is worth.
-        "pimc2nq" => {
-            let mut b = PimcBot::new(seed, w, 2, 4);
-            b.quiet = false;
-            Box::new(b)
-        }
-        "pimc2w" => Box::new(PimcBot::new(seed, Weights::flat(), 2, 4)),
-        "pimc2m" => Box::new(PimcBot::new(seed, Weights::mild(), 2, 4)),
-        "pimc2risk" => {
-            let mut w2 = w;
-            w2.hanging = 0.12;
-            Box::new(PimcBot::new(seed, w2, 2, 4))
-        }
         "pimc2e" => {
             let mut w2 = w;
             w2.eng = 25.0;
@@ -184,16 +155,6 @@ fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
             b.turns = false;
             Box::new(b)
         }
-        "pimc2nb" => {
-            let mut b = PimcBot::new(seed, w, 2, 4);
-            b.bounds = false;
-            Box::new(b)
-        }
-        "pimc1h" => {
-            let mut b = PimcBot::new(seed, w, 1, 4);
-            b.fixed_layout = true;
-            Box::new(b)
-        }
         "pimc3h" => {
             let mut b = PimcBot::new(seed, w, 3, 2);
             b.fixed_layout = true;
@@ -211,8 +172,6 @@ fn main() {
         "bench" => bench(&args),
         "match" => match_pair(&args),
         "team" => team_match(&args),
-        "train" => train(&args),
-        "tune" => tune(&args),
         "learn" => learn(&args),
         "why" => why(&args),
         "value" => value(&args),
@@ -223,8 +182,6 @@ fn main() {
             println!("  bench  [--games N] [--map two|four]");
             println!("  match  --a BOT --b BOT [--games N] [--map two|four] [--vis dark|all]");
             println!("  team   --a BOT --b BOT [--games N] [--vis dark|all]   (four players, two teams)");
-            println!("  train  [--rounds N] [--games N] [--depth D] [--samples S] [--map two|four]");
-            println!("  tune   [--iters N] [--games N] [--depth D] [--samples S] [--map two|four]");
             println!("  learn  [--games N] [--epochs N] [--lr X] [--map two|four]  (train hidden-piece beliefs)");
             println!("  why    [--games N] [--bot BOT] [--map two|four]   (describe what the engine does)");
             println!("  value  [--games N] [--threads T] [--epochs E] [--out net.txt]   (self taught value net)");
@@ -237,7 +194,7 @@ fn main() {
 fn bench(args: &[String]) {
     let games: u32 = num(args, "--games", 2);
     let map = MapKind::parse(&arg(args, "--map", "two")).expect("bad map");
-    let kinds = ["random", "greedy", "pimc1", "pimc2", "mcts"];
+    let kinds = ["random", "greedy", "pimc1", "pimc2"];
     println!(
         "bench map={} games={} (seat swap on odd games)",
         map.name(),
@@ -599,56 +556,6 @@ fn value(args: &[String]) {
     println!("  final loss {:.4}", loss);
     std::fs::write(&out, net.save()).expect("write net");
     println!("saved {}", out);
-}
-
-fn tune(args: &[String]) {
-    let cfg = TuneCfg {
-        iters: num(args, "--iters", 30),
-        games: num(args, "--games", 200),
-        depth: num(args, "--depth", 1),
-        samples: num(args, "--samples", 2),
-        map: MapKind::parse(&arg(args, "--map", "two")).expect("bad map"),
-        c: num(args, "--c", 0.15),
-        alpha: num(args, "--alpha", 0.06),
-    };
-    println!(
-        "tune iters={} games={} depth={} samples={} map={:?}",
-        cfg.iters, cfg.games, cfg.depth, cfg.samples, cfg.map
-    );
-    let seed: u64 = num(args, "--seed", 11u64);
-    let w = spsa(Weights::default(), &cfg, seed, |l| {
-        println!(
-            "iter {:>3}  score {:.3}  alpha {:.4}",
-            l.iter, l.score, l.alpha
-        );
-    });
-    println!("tuned: {}", to_source(&w));
-}
-
-fn train(args: &[String]) {
-    let cfg = TrainCfg {
-        rounds: num(args, "--rounds", 20),
-        games: num(args, "--games", 6),
-        depth: num(args, "--depth", 2),
-        samples: num(args, "--samples", 2),
-        map: MapKind::parse(&arg(args, "--map", "two")).expect("bad map"),
-    };
-    println!(
-        "train rounds={} games={} depth={} samples={} map={:?}",
-        cfg.rounds, cfg.games, cfg.depth, cfg.samples, cfg.map
-    );
-    let start = std::time::Instant::now();
-    let (w, log) = hill_climb(Weights::default(), &cfg, 42, |r| {
-        println!(
-            "round {:>2}  score {:.2}  {}  best {:.2}",
-            r.round,
-            r.score,
-            if r.accepted { "accept" } else { "reject" },
-            r.best_score
-        );
-    });
-    println!("done in {:.1}s, accepted {}", start.elapsed().as_secs_f32(), log.iter().filter(|r| r.accepted).count());
-    println!("tuned weights: {:?}", w);
 }
 
 fn play(args: &[String]) {

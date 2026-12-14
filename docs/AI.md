@@ -253,19 +253,29 @@ cp belief.txt models/belief-default.txt
 | 网络 + 深度2（mix 0.6）vs pimc2 | 24 局 | 13-11（0.54），170 ms/步 |
 | 只用网络（深度1，mix 0.7）vs pimc2 | 24 局 | 1-23（0.04），0.3 ms/步 |
 
-结论：**单独用网络评估很弱**（0.04），放进搜索里与手工评估混合只有微弱正向，
-而且慢 16 倍。已把网络限制在“非吃子叶子”上以降低开销。数据管线本身很快
-（约 1700 样本/秒，13 线程），足以支撑更长时间的训练，但当前的收益不值。
+结论：**单独用网络评估很弱**（0.04），放进搜索里与手工评估混合只有微弱正向。
+速度问题已修：特征里的“可走法”原来调 `moves_for` 生成全部着法，是主要开销，
+换成“我方棋子相邻空格数”后，网络版从 170 ms/步降到 9.7 ms/步（与 pimc2 持平）。
+数据管线约 1700 样本/秒（13 线程）。
+
+## 已删除的方法（算力/效果不占优）
+
+下面几项都做过成对局实测，收益在噪声内或明显更差，已从代码里删除：
+
+- **平铺蒙特卡洛（MCTS + 随机模拟）**：随机模拟在暗棋里噪声太大，明显弱于 PIMC；
+- **爬山调参（`train` 命令）**：20 轮后成对局 0.50，权重漂移但不变强；
+- **SPSA 调参（`tune` 命令）**：同上，收益在噪声内；
+- **一系列消融专用 bot 名**（不同采样数/权重变体）：已测完，结论写在本文，保留名字
+  只会让 `make()` 变长。
+
+保留的训练方式：自对弈信念学习（`learn`）与自对弈价值网络（`value`）。
 
 ## 训练命令
 
 ```bash
-# 爬山（旧方法，收益在噪声内）
-./target/release/junqi-cli train --rounds 20 --games 8 --depth 2 --samples 2
+# 自对弈 + 价值网络（纯自主学习，不用人类棋谱），默认用满核，带进度条与逐轮检查点
+./target/release/junqi-cli value --games 20000 --epochs 20 --out models/value-net.txt
 
-# SPSA：成对自对弈，每轮 200 局约 1 秒
-./target/release/junqi-cli tune --iters 40 --games 200 --depth 1 --samples 2
-
-# 自对弈训练隐藏棋子信念（强化学习式，纯 CPU）
-./target/release/junqi-cli learn --games 2000 --epochs 200 --lr 0.2 --out belief.txt
+# 自对弈训练隐藏棋子信念（纯 CPU）
+./target/release/junqi-cli learn --games 2000 --epochs 200 --lr 0.2 --out models/belief.txt
 ```

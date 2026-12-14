@@ -190,8 +190,20 @@ pub fn encode(g: &Game, team: u8) -> Vec<f32> {
     k += 1;
     x[k] = g.quiet as f32 / 300.0;
     k += 1;
-    let moves = g.moves_for(g.turn).len() as f32;
-    x[k] = moves / 100.0;
+    // Cheap mobility: empty squares next to my own pieces. Generating all
+    // legal moves here was the main cost of this encoder.
+    let mut mobility = 0.0;
+    for i in 0..g.b.n {
+        if g.code[i] == EMPTY || g.teams[g.owner[i] as usize] != team {
+            continue;
+        }
+        for &nb in &g.b.road[i] {
+            if g.code[nb as usize] == EMPTY {
+                mobility += 1.0;
+            }
+        }
+    }
+    x[k] = mobility / 100.0;
     k += 1;
     let mut hidden = 0.0;
     for i in 0..g.b.n {
