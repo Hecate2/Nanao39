@@ -1388,6 +1388,43 @@ mod tests {
         Game::with_seats(Arc::new(Board::new(map)), vis, seats)
     }
 
+    /// The search keeps its move list on the stack (`MoveList`), so the bound
+    /// `MAX_MOVES` must really hold. Random play on the biggest map is a decent
+    /// upper-bound probe: every army starts full, and engineers get loose.
+    #[test]
+    fn move_list_bound_holds_on_both_maps() {
+        for map in [MapKind::Two, MapKind::Four] {
+            let b = Arc::new(Board::new(map));
+            for seed in 0..40u64 {
+                let mut g = Game::new(b.clone(), Visibility::Dark);
+                let mut rng = Rng::new(seed + 1);
+                for p in 0..4u8 {
+                    if !g.seats[p as usize] {
+                        continue;
+                    }
+                    for (n, c) in crate::setup::random_layout(&b, p, &mut rng) {
+                        g.force_place(p, n, c);
+                    }
+                }
+                let mut guard = 0;
+                while g.status == Status::Playing && guard < 400 {
+                    let ms = g.legal_moves();
+                    assert!(
+                        ms.len() < MAX_MOVES,
+                        "{:?} seed {}: {} moves",
+                        map,
+                        seed,
+                        ms.len()
+                    );
+                    assert!(!ms.is_empty());
+                    let i = rng.below(ms.len() as u32) as usize;
+                    g.apply(ms[i]);
+                    guard += 1;
+                }
+            }
+        }
+    }
+
     #[test]
     fn rail_moves_cannot_jump_over_pieces() {
         // The left side line runs from one back row to the other. A piece in
