@@ -210,6 +210,11 @@ pub struct PimcBot {
     /// and exploiting a fixed reply. The probability is taken over the scores
     /// averaged over ALL samples (not per-sample) — avoids strategy fusion.
     pub policy_temp: f32,
+    /// Extra depth once at most N enemy pieces are still unrevealed:
+    /// `(N, depth)`. Off by default; uniform depth 3 measured worse because
+    /// the midgame has too much hidden information, but a flag race with few
+    /// unknown pieces is a different problem.
+    pub endgame: Option<(usize, u32)>,
     /// Resolve captures into unrevealed squares as chance nodes over the
     /// public piece pool instead of using the sampled identity. In theory this
     /// stops the search from handing the opponent knowledge of our hidden
@@ -248,6 +253,7 @@ impl PimcBot {
             layout_temp: 0.0,
             conceal: 0.0,
             policy_temp: 0.0,
+            endgame: None,
             chance: false,
             threads: DEFAULT_THREADS.load(std::sync::atomic::Ordering::Relaxed),
             rng: Rng::new(seed),
@@ -473,7 +479,24 @@ impl Bot for PimcBot {
         let team = g.teams[seat as usize];
         let n = moves.len();
         let samples = self.samples.max(1);
-        let depth = self.depth;
+        // Deeper search once the enemies are mostly revealed. In the endgame
+        // the hidden-information pathologies that make depth useless (and the
+        // sampled world almost identical across samples) are gone, while flag
+        // races become sharp tactics. `endgame` = (max hidden enemies, depth).
+        let mut depth = self.depth;
+        if let Some((max_hidden, deep)) = self.endgame {
+            let hidden = (0..g.b.n)
+                .filter(|&i| {
+                    let p = g.owner[i];
+                    p != NOBODY
+                        && g.teams[p as usize] != team
+                        && g.visible(seat, i) == EMPTY
+                })
+                .count();
+            if hidden <= max_hidden {
+                depth = depth.max(deep);
+            }
+        }
         let quiet = self.quiet;
         let decide = self.decide;
         // Concealment is computed from what *we* know (our pieces, our move

@@ -227,6 +227,17 @@ fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
             b.defensive_mix = 0.75;
             Box::new(b)
         }
+        // Endgame depth extension: (max hidden enemies, depth).
+        "pimc2e3" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.endgame = Some((6, 3));
+            Box::new(b)
+        }
+        "pimc2e4" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.endgame = Some((6, 4));
+            Box::new(b)
+        }
         // Chance-node resolution of hidden fights (measured 0.26: weaker).
         "pimc2ch" => {
             let mut b = PimcBot::new(seed, w, 2, 4);
@@ -343,9 +354,19 @@ fn match_pair(args: &[String]) {
     let vis = Visibility::parse(&arg(args, "--vis", "dark")).expect("bad vis");
     let ka = arg(args, "--a", "greedy");
     let kb = arg(args, "--b", "pimc2");
-    let mut a = make(&ka, 3);
-    let mut b = make(&kb, 9);
-    let st = match_bots(a.as_mut(), b.as_mut(), map, vis, games, 4242, 400);
+    // Replication: repeat a headline match with another independent seed.
+    // Without --seed the historical defaults are kept so old tables reproduce
+    // bit for bit.
+    let (sa, sb, arena) = match args.iter().position(|x| x == "--seed") {
+        Some(i) => {
+            let s: u64 = args.get(i + 1).and_then(|v| v.parse().ok()).expect("--seed");
+            (s, s ^ 6, s)
+        }
+        None => (3, 9, 4242),
+    };
+    let mut a = make(&ka, sa);
+    let mut b = make(&kb, sb);
+    let st = match_bots(a.as_mut(), b.as_mut(), map, vis, games, arena, 400);
     println!(
         "{} vs {}  map={} vis={}  score {:.2}  (+{} ={} -{})  {:>6.1} vs {:>6.1} ms  avg {} plies",
         ka,
