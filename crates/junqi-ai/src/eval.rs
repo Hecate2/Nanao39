@@ -1,7 +1,8 @@
 use junqi_core::*;
 
-/// Static values and positional weights. Hill climbing (see `train.rs`)
-/// tunes these from self play.
+/// Static values and positional weights. These hand-tuned numbers are the
+/// evaluation used by the search (parameter tuning was tried and removed;
+/// see docs/AI.md).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Weights {
     /// Value of one piece code.
@@ -53,7 +54,7 @@ impl Default for Weights {
 }
 
 impl Weights {
-    /// Named knobs that hill climbing is allowed to change.
+    /// Named knobs, kept for weight-inspection tooling.
     pub const KNOBS: usize = 20;
 
     pub fn knob(&self, i: usize) -> f32 {

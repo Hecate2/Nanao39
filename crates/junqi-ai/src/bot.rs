@@ -206,7 +206,10 @@ fn score_sample(
         c.turn = seat;
         c.apply(mv);
         // Every root move gets a full window: averaging *bounds* over samples
-        // misranks moves. PVS stays inside the tree.
+        // misranks moves. PVS stays inside the tree. No shuffle penalty here:
+        // a determinized clone has no move log, and depth>=1 search already
+        // values repeating a move correctly (measured: the penalty is harmful,
+        // 0.47 over 240 paired games — see docs/AI.md).
         let v = if depth <= 1 {
             eval(&c, team, w)
         } else {
@@ -220,7 +223,7 @@ fn score_sample(
                 quiet,
             )
         };
-        scores.push(v - shuffle_penalty(det, seat, mv));
+        scores.push(v);
     }
     scores
 }

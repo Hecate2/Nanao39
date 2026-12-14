@@ -146,7 +146,7 @@ fn main() {
     let cmd = args.first().cloned().unwrap_or_else(|| "help".into());
     // One game at a time may use every core. The self-play generators already
     // run many games in parallel, so their bots stay single threaded.
-    if cmd != "value" && cmd != "learn" {
+    if cmd != "learn" {
         junqi_ai::set_default_threads(junqi_ai::progress::cores());
     }
     match cmd.as_str() {

@@ -33,7 +33,7 @@ cargo build --release
 
 # 命令行：AI 对战与基准
 ./target/release/junqi-cli bench --games 4 --map two
-./target/release/junqi-cli train --rounds 20 --games 6
+./target/release/junqi-cli learn --games 200 --epochs 60 --out models/belief.txt
 ./target/release/junqi-cli play --map two --vis all
 
 # 适配器（JSON 行）
