@@ -6,6 +6,7 @@ use junqi_core::*;
 
 use crate::belief::{features, BeliefModel};
 use crate::eval::{eval, Weights};
+use crate::net::{MovePrior, ValueNet, VALUE_SCALE};
 use crate::search::{public_pools, search, Pools};
 use crate::setup_prior::SetupPrior;
 
@@ -225,6 +226,22 @@ pub struct PimcBot {
     /// Threads used to score the samples of one move. 1 keeps the bot tiny;
     /// a single game on a many-core machine should raise it.
     pub threads: usize,
+    /// Learned prior over candidate moves, distilled from self-play. It orders
+    /// the root moves and, with `prior_w`, breaks near-ties: the sampled score
+    /// of two moves often differs by less than the sampling noise, while the
+    /// prior has averaged that noise away over thousands of decisions.
+    pub prior: Option<Arc<MovePrior>>,
+    /// Weight of the prior logit in the root score (evaluation units).
+    pub prior_w: f32,
+    /// Search only the top-K root moves under the prior (0 = all of them).
+    /// This buys time, not strength: it is measured as its own ablation.
+    pub prior_topk: usize,
+    /// Learned P(win) model. Applied at the root only: the earlier experiment
+    /// that mixed a value net into the leaves lost strength, because a linear
+    /// model cannot see the tactics the hand evaluation encodes.
+    pub value: Option<Arc<ValueNet>>,
+    /// Weight of the value term (multiplied by `VALUE_SCALE`).
+    pub value_w: f32,
     pub rng: Rng,
 }
 
@@ -256,6 +273,11 @@ impl PimcBot {
             endgame: None,
             chance: false,
             threads: DEFAULT_THREADS.load(std::sync::atomic::Ordering::Relaxed),
+            prior: None,
+            prior_w: 0.0,
+            prior_topk: 0,
+            value: None,
+            value_w: 0.0,
             rng: Rng::new(seed),
         }
     }
@@ -472,9 +494,26 @@ impl Bot for PimcBot {
             );
             self.setup_prior = Some(Arc::new(prior));
         }
-        let moves = g.moves_for(seat);
+        let mut moves = g.moves_for(seat);
         if moves.is_empty() {
             return None;
+        }
+        // Learned move prior. Computed from the real (unsampled) game, and only
+        // once per decision: it is a function of the information set, not of a
+        // sampled world. Sorting the root moves by it also helps the search
+        // (PVS prunes more when the best candidate comes first).
+        let mut prior_logit: Vec<f32> = Vec::new();
+        if let Some(p) = &self.prior {
+            if p.trained && (self.prior_w != 0.0 || self.prior_topk > 0) {
+                let l: Vec<f32> = moves.iter().map(|&m| p.score(g, seat, m)).collect();
+                let mut idx: Vec<usize> = (0..moves.len()).collect();
+                idx.sort_by(|&a, &b| l[b].partial_cmp(&l[a]).unwrap_or(std::cmp::Ordering::Equal));
+                if self.prior_topk > 0 && idx.len() > self.prior_topk {
+                    idx.truncate(self.prior_topk);
+                }
+                prior_logit = idx.iter().map(|&i| l[i]).collect();
+                moves = idx.iter().map(|&i| moves[i]).collect();
+            }
         }
         let team = g.teams[seat as usize];
         let n = moves.len();
@@ -579,11 +618,56 @@ impl Bot for PimcBot {
                 top_sum[i] = col[..k].iter().sum::<f32>() / k as f32;
             }
         }
-        let key = |i: usize| match decide {
-            Decide::Mean => total[i] - conceal[i],
-            Decide::Vote => votes[i] as f32,
-            Decide::Rank => ranks[i],
-            Decide::Optimistic(_) => top_sum[i] - conceal[i],
+        // Learned value at the root: for each candidate, the win probability
+        // averaged over the sampled worlds. This is a strategic term the
+        // 2-ply search cannot express (what our remaining engineers and bombs
+        // are worth against what the enemy still has), not a replacement for
+        // the tactical evaluation at the leaves.
+        let prior_w = self.prior_w;
+        let value_w = self.value_w;
+        let mut vterm = vec![0.0f32; n];
+        if value_w != 0.0 && matches!(decide, Decide::Mean | Decide::Optimistic(_)) {
+            if let Some(vn) = &self.value {
+                if vn.trained && !dets.is_empty() {
+                    for (i, &mv) in moves.iter().enumerate() {
+                        let mut s = 0.0f32;
+                        for d in &dets {
+                            let mut c = d.clone_light();
+                            c.turn = seat;
+                            c.apply(mv);
+                            s += match c.status {
+                                Status::Finished { winner } => {
+                                    if winner == team {
+                                        1.0
+                                    } else {
+                                        0.0
+                                    }
+                                }
+                                Status::Draw => 0.5,
+                                Status::Playing => vn.win_prob(&c, team, &self.w),
+                            };
+                        }
+                        vterm[i] = VALUE_SCALE * (2.0 * s / dets.len() as f32 - 1.0);
+                    }
+                }
+            }
+        }
+        let key = |i: usize| {
+            let mut k = match decide {
+                Decide::Mean => total[i] - conceal[i],
+                Decide::Vote => votes[i] as f32,
+                Decide::Rank => ranks[i],
+                Decide::Optimistic(_) => top_sum[i] - conceal[i],
+            };
+            // The prior and the value net work in evaluation units, so they
+            // only make sense for the aggregations that average scores.
+            if matches!(decide, Decide::Mean | Decide::Optimistic(_)) {
+                if !prior_logit.is_empty() {
+                    k += prior_w * prior_logit[i];
+                }
+                k += value_w * vterm[i];
+            }
+            k
         };
         let mut bi = 0;
         let mut bv = f32::NEG_INFINITY;

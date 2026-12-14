@@ -53,6 +53,23 @@ fn conceal_bot(seed: u64, strength: f32, depth: u32, samples: u32) -> Box<dyn Bo
     Box::new(b)
 }
 
+/// Attach the learned move prior / value net if the model files exist. The
+/// files are produced by `junqi-cli train`; without them the ablation bots
+/// behave exactly like the plain engine.
+fn with_nets(mut b: PimcBot) -> PimcBot {
+    if let Ok(text) = std::fs::read_to_string("models/policy-default.txt") {
+        if let Some(p) = MovePrior::load(&text) {
+            b.prior = Some(Arc::new(p));
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string("models/value-default.txt") {
+        if let Some(v) = ValueNet::load(&text) {
+            b.value = Some(Arc::new(v));
+        }
+    }
+    b
+}
+
 fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
     let w = Weights::default();
     match kind {
@@ -293,6 +310,35 @@ fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
                     return Box::new(PimcBot::new(seed, w, depth.max(1), samples.max(1)));
                 }
             }
+            // Learned nets. `pimc2p<W>` = move prior with weight W (eval units),
+            // `pimc2v<P>` = value net with weight P/100, `pimc2pv` = both at the
+            // default weights, `pimc2pk<K>` = prior used only to prune the root
+            // to K candidates.
+            if let Some(rest) = kind.strip_prefix("pimc2") {
+                if rest == "pv" {
+                    let mut b = with_nets(PimcBot::new(seed, w, 2, 4));
+                    b.prior_w = 150.0;
+                    b.value_w = 1.0;
+                    return Box::new(b);
+                }
+                if let Some(k) = rest.strip_prefix("pk") {
+                    if let Ok(k) = k.parse::<usize>() {
+                        let mut b = with_nets(PimcBot::new(seed, w, 2, 4));
+                        b.prior_topk = k.max(1);
+                        return Box::new(b);
+                    }
+                }
+                if let Some(x) = rest.strip_prefix('p') {
+                    let mut b = with_nets(PimcBot::new(seed, w, 2, 4));
+                    b.prior_w = x.parse().unwrap_or(150.0);
+                    return Box::new(b);
+                }
+                if let Some(x) = rest.strip_prefix('v') {
+                    let mut b = with_nets(PimcBot::new(seed, w, 2, 4));
+                    b.value_w = x.parse::<f32>().unwrap_or(100.0) / 100.0;
+                    return Box::new(b);
+                }
+            }
             panic!("unknown bot {}", kind)
         }
     }
@@ -303,7 +349,7 @@ fn main() {
     let cmd = args.first().cloned().unwrap_or_else(|| "help".into());
     // One game at a time may use every core. The self-play generators already
     // run many games in parallel, so their bots stay single threaded.
-    if cmd != "learn" {
+    if cmd != "learn" && cmd != "train" {
         junqi_ai::set_default_threads(junqi_ai::progress::cores());
     }
     match cmd.as_str() {
@@ -311,6 +357,7 @@ fn main() {
         "match" => match_pair(&args),
         "team" => team_match(&args),
         "learn" => learn(&args),
+        "train" => train_nets(&args),
         "why" => why(&args),
         "deception" => deception(&args),
         "play" => play(&args),
@@ -321,6 +368,7 @@ fn main() {
             println!("  match  --a BOT --b BOT [--games N] [--map two|four] [--vis dark|all]");
             println!("  team   --a BOT --b BOT [--games N] [--vis dark|all]   (four players, two teams)");
             println!("  learn  [--games N] [--epochs N] [--lr X] [--map two|four]  (train hidden-piece beliefs)");
+            println!("  train  [--games N] [--epochs N] [--map two|four]  (train the move prior + value net)");
             println!("  why    [--games N] [--bot BOT] [--map two|four]   (describe what the engine does)");
             println!("  deception [--games N] [--map two|four]   (measure how predictable each bot's layout is)");
             println!("  play   [--map two|four] [--vis dark|all] [--seat 0|2] [--bot pimc2]");
@@ -441,6 +489,70 @@ fn team_match(args: &[String]) {
         dr,
         ms / games.max(1) as f64
     );
+}
+
+/// Train the move prior and the value net from self-play, then print the
+/// weights that matter most. The weights are the explanation: a positive
+/// "eat_flag" weight says the engine learned to value taking the flag, a
+/// positive "eng_x_mines" says engineers are worth more while enemy mines
+/// remain.
+fn train_nets(args: &[String]) {
+    let cfg = TrainCfg {
+        games: num(args, "--games", 800u32),
+        seed: num(args, "--seed", 20241214u64),
+        map: MapKind::parse(&arg(args, "--map", "two")).expect("bad map"),
+        depth: num(args, "--depth", 2u32),
+        samples: num(args, "--samples", 4u32),
+        max_ply: 400,
+        epochs: num(args, "--epochs", 6u32),
+        lr: num(args, "--lr", 0.05f32),
+        cands: num(args, "--cands", 12usize),
+        ..TrainCfg::default()
+    };
+    println!(
+        "train map={} games={} depth={} samples={} epochs={} lr={}",
+        cfg.map.name(),
+        cfg.games,
+        cfg.depth,
+        cfg.samples,
+        cfg.epochs,
+        cfg.lr
+    );
+    let t0 = std::time::Instant::now();
+    let (prior, value, st) = train_from_selfplay(&cfg, |line| println!("{}", line));
+    println!(
+        "done in {:.1}s: {} decisions (hit {:.3}), {} positions (acc {:.3}, val acc {:.3}, val loss {:.4})",
+        t0.elapsed().as_secs_f64(),
+        st.decisions,
+        st.policy_hit,
+        st.values,
+        st.value_acc,
+        st.value_val_acc,
+        st.value_val_loss
+    );
+    show("move prior", &prior.w, &junqi_ai::net::MOVE_FEATURE_NAMES);
+    show("value net", &value.w, &junqi_ai::net::VALUE_FEATURE_NAMES);
+    for (path, text) in [
+        ("models/policy.txt", prior.save()),
+        ("models/value.txt", value.save()),
+    ] {
+        match std::fs::write(path, text) {
+            Ok(()) => println!("saved {}", path),
+            Err(e) => println!("could not write {}: {}", path, e),
+        }
+    }
+}
+
+/// Print the eight largest weights, signed, so the trained model can be read.
+fn show(name: &str, w: &[f32], names: &[&str]) {
+    let mut idx: Vec<usize> = (0..w.len()).collect();
+    idx.sort_by(|&a, &b| w[b].abs().partial_cmp(&w[a].abs()).unwrap());
+    let parts: Vec<String> = idx
+        .iter()
+        .take(8)
+        .map(|&i| format!("{}{:+.3}", names[i], w[i]))
+        .collect();
+    println!("  {}: {}", name, parts.join("  "));
 }
 
 /// Train the hidden-piece belief model from self-play and print its accuracy.

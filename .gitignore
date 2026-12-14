@@ -3,3 +3,5 @@ target/
 *.log
 belief.txt
 belief2.txt
+policy.txt
+value.txt
