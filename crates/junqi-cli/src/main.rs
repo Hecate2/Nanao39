@@ -340,15 +340,21 @@ fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
             b.decide = Decide::Optimistic(8);
             Box::new(b)
         }
-        // Generic sweep name: pimc<depth>s<samples>, e.g. pimc3s4 / pimc2s16.
-        // Keeps parameter sweeps out of this list.
+        // Generic sweep name: pimc<depth>s<samples>[w<root width>], e.g.
+        // pimc3s4 / pimc2s16 / pimc4s8w12. Keeps parameter sweeps out of this
+        // list.
         _ => {
-            if let Some((d, s)) = kind
-                .strip_prefix("pimc")
-                .and_then(|r| r.split_once('s'))
-            {
-                if let (Ok(depth), Ok(samples)) = (d.parse::<u32>(), s.parse::<u32>()) {
-                    return Box::new(PimcBot::new(seed, w, depth.max(1), samples.max(1)));
+            if let Some(rest) = kind.strip_prefix("pimc") {
+                if let Some((d, s)) = rest.split_once('s') {
+                    let (samples, width) = match s.split_once('w') {
+                        Some((s, k)) => (s, k.parse::<usize>().unwrap_or(0)),
+                        None => (s, 0),
+                    };
+                    if let (Ok(depth), Ok(samples)) = (d.parse::<u32>(), samples.parse::<u32>()) {
+                        let mut b = PimcBot::new(seed, w, depth.max(1), samples.max(1));
+                        b.root_width = width;
+                        return Box::new(b);
+                    }
                 }
             }
             // Learned nets. `pimc2p<W>` = move prior with weight W (eval units),

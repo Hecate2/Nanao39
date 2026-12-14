@@ -255,6 +255,11 @@ pub struct PimcBot {
     /// moves. 0 = plain PIMC. It measures neutral at equal cost (docs/AI.md),
     /// so it is an ablation, not the default.
     pub iss_k: usize,
+    /// Search only the `K` most promising root moves (0 = all). Candidates are
+    /// screened with a 0-ply evaluation averaged over the sampled worlds, which
+    /// is the cheapest screen that still respects the hidden pieces. Trading
+    /// width for depth is a strength decision, so it is measured, not assumed.
+    pub root_width: usize,
     pub rng: Rng,
 }
 
@@ -294,6 +299,7 @@ impl PimcBot {
             value: None,
             value_w: 0.0,
             iss_k: 0,
+            root_width: 0,
             rng: Rng::new(seed),
         }
     }
@@ -532,7 +538,7 @@ impl Bot for PimcBot {
             }
         }
         let team = g.teams[seat as usize];
-        let n = moves.len();
+        let mut n = moves.len();
         let mut samples = self.samples.max(1);
         if self.samples_four > 0 && g.b.kind == MapKind::Four {
             samples = self.samples_four;
@@ -562,7 +568,7 @@ impl Bot for PimcBot {
         let decide = self.decide;
         // Concealment is computed from what *we* know (our pieces, our move
         // log), so it is identical in every sample: compute it once here.
-        let conceal: Vec<f32> = if self.conceal > 0.0 {
+        let mut conceal: Vec<f32> = if self.conceal > 0.0 {
             moves
                 .iter()
                 .map(|&mv| self.conceal_penalty(g, seat, mv))
@@ -594,6 +600,38 @@ impl Bot for PimcBot {
         } else {
             [[0.0f32; NUM_CODES]; 4]
         };
+        // 2b. Optional root-width screen. A 0-ply evaluation of every root move
+        // averaged over the sampled worlds is cheap (one `eval` per move per
+        // sample), and it lets the real search spend its budget on the moves
+        // that are not obviously bad. It is still a width/depth trade, so it is
+        // an ablation: `pimc<d>s<n>w<k>`.
+        if self.root_width > 0 && n > self.root_width {
+            let mut score = vec![0.0f32; n];
+            for d in &dets {
+                for (i, &mv) in moves.iter().enumerate() {
+                    let mut c = d.clone_light();
+                    c.turn = seat;
+                    c.apply_silent(mv);
+                    score[i] += eval(&c, team, &self.w);
+                }
+            }
+            let mut idx: Vec<usize> = (0..n).collect();
+            idx.sort_by(|&a, &b| {
+                score[b]
+                    .partial_cmp(&score[a])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            idx.truncate(self.root_width);
+            // Keep the original order so the aggregation below stays aligned
+            // and ties still resolve the way the generator produced them.
+            idx.sort_unstable();
+            moves = idx.iter().map(|&i| moves[i]).collect();
+            if !prior_logit.is_empty() {
+                prior_logit = idx.iter().map(|&i| prior_logit[i]).collect();
+            }
+            conceal = idx.iter().map(|&i| conceal[i]).collect();
+            n = moves.len();
+        }
         let all = if self.iss_k > 0 {
             // One decision per information set (see `isset.rs`). The whole
             // belief set is searched together, so there is exactly one score
