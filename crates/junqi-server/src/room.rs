@@ -165,10 +165,16 @@ impl Room {
         let w = Weights::default();
         match self.seats[seat].profile.as_str() {
             "easy" => Box::new(GreedyBot::new(seed, w)),
-            // Four samples beat eight in a paired match; more depth did not
-            // help either, so the levels differ mostly in search depth.
+            // Depth 3 with four samples is the strongest setting measured on
+            // both maps (+0.11 mirror, +0.06 vs the old layout, +0.10 on the
+            // four-player map), but the four-player map has twice the branching
+            // factor, so it keeps depth 2 there to stay interactive.
             "hard" => Box::new(PimcBot::new(seed, w, 2, 4)),
-            "master" => Box::new(PimcBot::new(seed, w, 3, 4)),
+            "master" => {
+                let mut b = PimcBot::new(seed, w, 3, 4);
+                b.depth_four = 2;
+                Box::new(b)
+            }
             _ => Box::new(PimcBot::new(seed, w, 2, 4)),
         }
     }

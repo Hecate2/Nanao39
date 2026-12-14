@@ -145,6 +145,11 @@ pub fn set_default_threads(n: usize) {
 pub struct PimcBot {
     pub w: Weights,
     pub depth: u32,
+    /// Depth on the four-player map (0 = use `depth` everywhere). Depth 3 is
+    /// worth about +0.10 on either map, but the four-player map has twice the
+    /// branching factor and costs ~1.9 s/move there versus ~50 ms on the
+    /// two-player map, so the default keeps it at 2.
+    pub depth_four: u32,
     pub samples: u32,
     pub decide: Decide,
     /// Search captures beyond the depth limit (see `search::quiesce`).
@@ -242,6 +247,11 @@ pub struct PimcBot {
     pub value: Option<Arc<ValueNet>>,
     /// Weight of the value term (multiplied by `VALUE_SCALE`).
     pub value_w: f32,
+    /// Search with one decision per information set instead of one per sampled
+    /// world (`isset.rs`), capping the branching of inner nodes at this many
+    /// moves. 0 = plain PIMC. It measures neutral at equal cost (docs/AI.md),
+    /// so it is an ablation, not the default.
+    pub iss_k: usize,
     pub rng: Rng,
 }
 
@@ -250,6 +260,7 @@ impl PimcBot {
         PimcBot {
             w,
             depth,
+            depth_four: 0,
             samples,
             decide: Decide::Mean,
             quiet: true,
@@ -278,6 +289,7 @@ impl PimcBot {
             prior_topk: 0,
             value: None,
             value_w: 0.0,
+            iss_k: 0,
             rng: Rng::new(seed),
         }
     }
@@ -523,6 +535,9 @@ impl Bot for PimcBot {
         // sampled world almost identical across samples) are gone, while flag
         // races become sharp tactics. `endgame` = (max hidden enemies, depth).
         let mut depth = self.depth;
+        if self.depth_four > 0 && g.b.kind == MapKind::Four {
+            depth = self.depth_four;
+        }
         if let Some((max_hidden, deep)) = self.endgame {
             let hidden = (0..g.b.n)
                 .filter(|&i| {
@@ -572,17 +587,33 @@ impl Bot for PimcBot {
         } else {
             [[0.0f32; NUM_CODES]; 4]
         };
-        let all = score_samples(
-            &dets,
-            seat,
-            team,
-            &moves,
-            &self.w,
-            depth,
-            quiet,
-            self.threads,
-            &pools,
-        );
+        let all = if self.iss_k > 0 {
+            // One decision per information set (see `isset.rs`). The whole
+            // belief set is searched together, so there is exactly one score
+            // vector and the aggregation below sees a single sample.
+            vec![crate::isset::root_scores(
+                &dets,
+                seat,
+                team,
+                &moves,
+                depth,
+                self.iss_k,
+                &self.w,
+                self.threads,
+            )]
+        } else {
+            score_samples(
+                &dets,
+                seat,
+                team,
+                &moves,
+                &self.w,
+                depth,
+                quiet,
+                self.threads,
+                &pools,
+            )
+        };
         // 3. Turn per sample scores into the final ranking.
         let mut total = vec![0.0f32; n];
         let mut votes = vec![0u32; n];

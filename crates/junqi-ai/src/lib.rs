@@ -4,6 +4,7 @@ pub mod learn;
 pub mod bot;
 pub mod eval;
 pub mod explain;
+pub mod isset;
 pub mod net;
 pub mod progress;
 pub mod search;

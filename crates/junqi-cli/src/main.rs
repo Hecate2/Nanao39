@@ -78,6 +78,45 @@ fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
         "pimc1" => Box::new(PimcBot::new(seed, w, 1, 4)),
         "pimc2" => Box::new(PimcBot::new(seed, w, 2, 4)),
         "pimc3" => Box::new(PimcBot::new(seed, w, 3, 2)),
+        // Canonical default: depth 3 with 4 samples on the two-player map and
+        // depth 2 on the four-player one. `pimc3s4` is the same thing without
+        // the map override, `pimc2` is the old default (kept as the reference
+        // every ablation in docs/AI.md is measured against).
+        "pimc" => {
+            let mut b = PimcBot::new(seed, w, 3, 4);
+            b.depth_four = 2;
+            Box::new(b)
+        }
+        // Information-set search (one decision per belief set, see isset.rs).
+        // `iss2` is the control: it should reproduce the plain depth-2 PIMC.
+        "iss2" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.iss_k = 6;
+            Box::new(b)
+        }
+        "iss3" => {
+            let mut b = PimcBot::new(seed, w, 3, 4);
+            b.iss_k = 6;
+            Box::new(b)
+        }
+        "iss4" => {
+            let mut b = PimcBot::new(seed, w, 4, 3);
+            b.iss_k = 3;
+            Box::new(b)
+        }
+        // Robustness check for the inner branching cap: the opponent node is
+        // truncated to its most damaging moves, so a wide cap tests whether
+        // that truncation is what limits `iss3`.
+        "iss3k12" => {
+            let mut b = PimcBot::new(seed, w, 3, 4);
+            b.iss_k = 12;
+            Box::new(b)
+        }
+        "iss2s8" => {
+            let mut b = PimcBot::new(seed, w, 2, 8);
+            b.iss_k = 6;
+            Box::new(b)
+        }
         // Ablations, for measuring what each part is worth.
         "pimc2e" => {
             let mut w2 = w;
@@ -371,7 +410,7 @@ fn main() {
             println!("  train  [--games N] [--epochs N] [--map two|four]  (train the move prior + value net)");
             println!("  why    [--games N] [--bot BOT] [--map two|four]   (describe what the engine does)");
             println!("  deception [--games N] [--map two|four]   (measure how predictable each bot's layout is)");
-            println!("  play   [--map two|four] [--vis dark|all] [--seat 0|2] [--bot pimc2]");
+            println!("  play   [--map two|four] [--vis dark|all] [--seat 0|2] [--bot pimc]");
             println!("  adapter   JSON line protocol on stdin/stdout (see docs/ADAPTER.md)");
         }
     }
@@ -412,7 +451,7 @@ fn match_pair(args: &[String]) {
     let map = MapKind::parse(&arg(args, "--map", "two")).expect("bad map");
     let vis = Visibility::parse(&arg(args, "--vis", "dark")).expect("bad vis");
     let ka = arg(args, "--a", "greedy");
-    let kb = arg(args, "--b", "pimc2");
+    let kb = arg(args, "--b", "pimc");
     // Replication: repeat a headline match with another independent seed.
     // Without --seed the historical defaults are kept so old tables reproduce
     // bit for bit.
@@ -453,7 +492,7 @@ fn match_pair(args: &[String]) {
 fn team_match(args: &[String]) {
     let games: u32 = num(args, "--games", 6);
     let vis = Visibility::parse(&arg(args, "--vis", "dark")).expect("bad vis");
-    let ka = arg(args, "--a", "pimc2");
+    let ka = arg(args, "--a", "pimc");
     let kb = arg(args, "--b", "greedy");
     let (mut aw, mut bw, mut dr) = (0u32, 0u32, 0u32);
     let mut ms = 0.0f64;
@@ -707,7 +746,7 @@ fn why(args: &[String]) {
     use std::sync::Arc;
     let games: u32 = num(args, "--games", 6);
     let map = MapKind::parse(&arg(args, "--map", "two")).expect("bad map");
-    let kind = arg(args, "--bot", "pimc2");
+    let kind = arg(args, "--bot", "pimc");
     let samples: u32 = num(args, "--samples", 6);
     let mut moves = 0u32;
     let mut caps = 0u32;
@@ -807,7 +846,7 @@ fn play(args: &[String]) {
     let map = MapKind::parse(&arg(args, "--map", "two")).expect("bad map");
     let vis = Visibility::parse(&arg(args, "--vis", "all")).expect("bad visibility");
     let seat: u8 = num(args, "--seat", 0);
-    let bot_kind = arg(args, "--bot", "pimc2");
+    let bot_kind = arg(args, "--bot", "pimc");
     let board = Arc::new(Board::new(map));
     let mut rng = Rng::new(7);
     let mut g = Game::with_seats(board.clone(), vis, [true, false, true, false]);
