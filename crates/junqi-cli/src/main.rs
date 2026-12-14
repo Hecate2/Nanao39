@@ -227,8 +227,46 @@ fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
             b.defensive_mix = 0.75;
             Box::new(b)
         }
-
-        other => panic!("unknown bot {}", other),
+        // Structural belief: mines/bombs screen the flag (see docs/AI.md).
+        "pimc2g" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.belief_guard = 4.0;
+            Box::new(b)
+        }
+        "pimc2s16g" => {
+            let mut b = PimcBot::new(seed, w, 2, 16);
+            b.belief_guard = 4.0;
+            Box::new(b)
+        }
+        "pimc2g8" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.belief_guard = 8.0;
+            Box::new(b)
+        }
+        // Optimistic aggregation over 16 samples: average only the best k.
+        "pimc2op4" => {
+            let mut b = PimcBot::new(seed, w, 2, 16);
+            b.decide = Decide::Optimistic(4);
+            Box::new(b)
+        }
+        "pimc2op8" => {
+            let mut b = PimcBot::new(seed, w, 2, 16);
+            b.decide = Decide::Optimistic(8);
+            Box::new(b)
+        }
+        // Generic sweep name: pimc<depth>s<samples>, e.g. pimc3s4 / pimc2s16.
+        // Keeps parameter sweeps out of this list.
+        _ => {
+            if let Some((d, s)) = kind
+                .strip_prefix("pimc")
+                .and_then(|r| r.split_once('s'))
+            {
+                if let (Ok(depth), Ok(samples)) = (d.parse::<u32>(), s.parse::<u32>()) {
+                    return Box::new(PimcBot::new(seed, w, depth.max(1), samples.max(1)));
+                }
+            }
+            panic!("unknown bot {}", kind)
+        }
     }
 }
 

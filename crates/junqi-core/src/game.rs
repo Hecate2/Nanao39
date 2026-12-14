@@ -870,6 +870,29 @@ impl Game {
         turns: bool,
         prior: Option<&[f32]>,
     ) -> Game {
+        self.determinize_guarded(viewer, rng, bounds, deaths, turns, prior, 1.0)
+    }
+
+    /// As `determinize_biased`, plus a *structural* prior that mines and bombs
+    /// sit next to the flag. `guard` is the multiplicative weight for a
+    /// mine/bomb on a road neighbour of the flag; 1.0 disables it.
+    ///
+    /// Uniform placement is wrong in a way that matters: humans (and every
+    /// sensible generator, ours included) screen the flag with mines and a
+    /// bomb, so a sampler that scatters mines over the whole back area makes
+    /// the search plan against a phantom opponent. Measured: quadrupling the
+    /// sample count *lost* 0.09 (docs/AI.md) — the signature of a biased
+    /// belief, where more search just commits harder to the wrong plan.
+    pub fn determinize_guarded(
+        &self,
+        viewer: u8,
+        rng: &mut Rng,
+        bounds: bool,
+        deaths: bool,
+        turns: bool,
+        prior: Option<&[f32]>,
+        guard: f32,
+    ) -> Game {
         let mut g = self.clone_light();
         let (lo, no_mine, no_bomb) = self.beliefs(viewer, bounds);
         let eng_flag = self.engineer_flags(viewer, bounds && turns);
@@ -975,6 +998,7 @@ impl Game {
                 }
             }
             // Flag must sit in an own headquarters.
+            let mut flag_node: Option<usize> = None;
             if avail[FLAG as usize] > 0 {
                 let hqs: Vec<usize> = unknown
                     .iter()
@@ -987,9 +1011,19 @@ impl Game {
                     g.code[idx] = FLAG;
                     avail[FLAG as usize] -= 1;
                     unknown.retain(|&x| x != idx);
+                    flag_node = Some(idx);
                 }
+            } else {
+                // A flag we can already see is a known guard centre.
+                flag_node = (0..self.b.n)
+                    .find(|&i| self.owner[i] == p && self.visible(viewer, i) == FLAG);
             }
-            // Mines can only be in the last two rows.
+            let near_flag = |i: usize| match flag_node {
+                Some(f) => self.b.road[f].contains(&(i as u32)),
+                None => false,
+            };
+            // Mines can only be in the last two rows. They are far more likely
+            // on a road into the flag than anywhere else in the back area.
             while avail[MINE as usize] > 0 {
                 let cand: Vec<usize> = unknown
                     .iter()
@@ -1000,8 +1034,30 @@ impl Game {
                             && !no_mine[i]
                     })
                     .collect();
-                let idx = match rng.pick(&cand) {
-                    Some(&i) => i,
+                let idx = if guard > 1.0 {
+                    let total: f32 = cand
+                        .iter()
+                        .map(|&i| if near_flag(i) { guard } else { 1.0 })
+                        .sum();
+                    if total <= 0.0 {
+                        None
+                    } else {
+                        let mut pick = (rng.next_u64() as f32 / u64::MAX as f32) * total;
+                        let mut chosen = None;
+                        for &i in &cand {
+                            pick -= if near_flag(i) { guard } else { 1.0 };
+                            if pick < 0.0 {
+                                chosen = Some(i);
+                                break;
+                            }
+                        }
+                        chosen.or_else(|| cand.last().copied())
+                    }
+                } else {
+                    rng.pick(&cand).copied()
+                };
+                let idx = match idx {
+                    Some(i) => i,
                     None => break,
                 };
                 g.code[idx] = MINE;
@@ -1034,6 +1090,11 @@ impl Game {
                         if q > 0.0 {
                             w *= q;
                         }
+                    }
+                    // Bombs screen the flag too: a mine sweeper that clears a
+                    // mine should run into a bomb.
+                    if c == BOMB as usize && near_flag(idx) {
+                        w *= guard;
                     }
                     w
                 };
@@ -1160,6 +1221,87 @@ mod tests {
 
     fn game_with(map: MapKind, vis: Visibility, seats: [bool; 4]) -> Game {
         Game::with_seats(Arc::new(Board::new(map)), vis, seats)
+    }
+
+    #[test]
+    fn rail_moves_cannot_jump_over_pieces() {
+        // The left side line runs from one back row to the other. A piece in
+        // front of the mover is attackable but not passable.
+        let mut g = empty_game(MapKind::Two);
+        let from = g.b.node(0, 5, 1);
+        let blocker = g.b.node(0, 3, 1);
+        g.force_place(0, from, CIC);
+        g.force_place(2, blocker, PLT);
+        let moves = g.moves_for(0);
+        let can = |n: u32| moves.iter().any(|m| m.to == n);
+        assert!(can(g.b.node(0, 4, 1)), "empty rail square is reachable");
+        assert!(can(blocker), "the blocker can be attacked");
+        assert!(!can(g.b.node(0, 2, 1)), "must not jump over a piece");
+        assert!(!can(g.b.node(0, 1, 1)), "must not jump over a piece");
+    }
+
+    #[test]
+    fn diagonals_exist_only_around_camps() {
+        let mut g = empty_game(MapKind::Two);
+        let post = g.b.node(0, 1, 2); // front row, not a camp
+        g.force_place(0, post, ENG);
+        let moves = g.moves_for(0);
+        let can = |n: u32| moves.iter().any(|m| m.to == n);
+        assert!(can(g.b.node(0, 2, 2)), "diagonal into a camp");
+        assert!(!can(g.b.node(0, 2, 3)), "no diagonal between plain posts");
+    }
+
+    #[test]
+    fn a_four_player_team_loses_only_when_both_seats_are_out() {
+        // Seats 0/2 are team 0 and seats 1/3 are team 1. Team 1 has only its
+        // two flags (the flags are immobile), so both seats are eliminated on
+        // their first turn and the team loses.
+        let b = Arc::new(Board::new(MapKind::Four));
+        let mut g = Game::with_seats(b.clone(), Visibility::All, [true; 4]);
+        g.force_place(1, g.b.hq[1][0], FLAG);
+        g.force_place(3, g.b.hq[3][0], FLAG);
+        g.force_place(2, g.b.hq[2][0], FLAG);
+        g.force_place(0, g.b.node(0, 5, 1), ENG);
+        g.turn = 0;
+        let mv = g.moves_for(0)[0];
+        g.apply(mv);
+        assert!(!g.alive[1] && !g.alive[3], "both seats are eliminated");
+        assert_eq!(g.status, Status::Finished { winner: 0 });
+    }
+
+    #[test]
+    fn guarded_sampling_clusters_mines_around_the_flag() {
+        // The structural prior must actually move mines onto the flag's roads;
+        // otherwise the A/B result would have no mechanism behind it.
+        let b = Arc::new(Board::new(MapKind::Two));
+        let mut rng = Rng::new(17);
+        let mut g = Game::with_seats(b.clone(), Visibility::Dark, [true, false, true, false]);
+        for (n, c) in setup::random_layout(&b, 2, &mut rng) {
+            g.force_place(2, n, c);
+        }
+        let mut avg = |guard: f32, rng: &mut Rng| -> f32 {
+            let mut total = 0.0;
+            for _ in 0..200 {
+                let d = g.determinize_guarded(0, rng, true, false, true, None, guard);
+                let flag = (0..d.b.n)
+                    .find(|&i| d.owner[i] == 2 && d.code[i] == FLAG)
+                    .expect("sampled flag");
+                let guards = d.b.road[flag]
+                    .iter()
+                    .filter(|&&n| d.owner[n as usize] == 2 && d.code[n as usize] == MINE)
+                    .count();
+                total += guards as f32;
+            }
+            total / 200.0
+        };
+        let uniform = avg(1.0, &mut rng);
+        let guarded = avg(6.0, &mut rng);
+        assert!(
+            guarded > uniform + 0.5,
+            "guard prior must concentrate mines ({:.2} vs {:.2})",
+            guarded,
+            uniform
+        );
     }
 
     #[test]
