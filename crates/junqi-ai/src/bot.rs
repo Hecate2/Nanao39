@@ -145,6 +145,16 @@ pub struct PimcBot {
     pub fixed_layout: bool,
     /// Use the flag-defending layout generator.
     pub defensive_layout: bool,
+    /// Use the flag-defending layout automatically on the two-player map.
+    /// A fully guarded flag is worth about +0.14 there (800 paired games),
+    /// while it is neutral on the four-player map, so the default is
+    /// map-dependent. Set to false for the old heuristic-layout baseline.
+    pub auto_defensive: bool,
+    /// Mix in the defensive generator for this fraction of games (0..1).
+    /// When set it overrides `auto_defensive`, so the caller gets exactly the
+    /// requested mix. Pure defence wins against the current bots but is a
+    /// fixed, readable structure; a mix trades a little strength for variety.
+    pub defensive_mix: f32,
     /// Use fight results to bound the rank of enemy survivors.
     pub bounds: bool,
     /// Remove pieces known to have died from the enemy sampling pool. This
@@ -202,6 +212,8 @@ impl PimcBot {
             quiet: true,
             fixed_layout: false,
             defensive_layout: false,
+            auto_defensive: true,
+            defensive_mix: 0.0,
             bounds: true,
             deaths: false,
             turns: true,
@@ -257,6 +269,58 @@ fn score_sample(
         scores.push(v);
     }
     scores
+}
+
+/// Score a set of independent determinizations, optionally in parallel. The
+/// samples are independent, so this is the one place where one move can use
+/// all cores. The returned vector is aligned with `dets`.
+fn score_samples(
+    dets: &[Game],
+    seat: u8,
+    team: u8,
+    moves: &[Mv],
+    w: &Weights,
+    depth: u32,
+    quiet: bool,
+    threads: usize,
+) -> Vec<Vec<f32>> {
+    if dets.is_empty() {
+        return Vec::new();
+    }
+    let nth = threads.clamp(1, dets.len());
+    if nth <= 1 {
+        return dets
+            .iter()
+            .map(|d| score_sample(d, seat, team, moves, w, depth, quiet))
+            .collect();
+    }
+    let per = dets.len().div_ceil(nth);
+    std::thread::scope(|sc| {
+        let mut hs = Vec::new();
+        for t in 0..nth {
+            let lo = t * per;
+            let hi = ((t + 1) * per).min(dets.len());
+            if lo >= hi {
+                continue;
+            }
+            hs.push((
+                lo,
+                sc.spawn(move || {
+                    dets[lo..hi]
+                        .iter()
+                        .map(|d| score_sample(d, seat, team, moves, w, depth, quiet))
+                        .collect::<Vec<_>>()
+                }),
+            ));
+        }
+        let mut out: Vec<Vec<f32>> = vec![Vec::new(); dets.len()];
+        for (lo, h) in hs {
+            for (k, s) in h.join().expect("sample thread").into_iter().enumerate() {
+                out[lo + k] = s;
+            }
+        }
+        out
+    })
 }
 
 impl PimcBot {
@@ -356,14 +420,21 @@ impl Bot for PimcBot {
 
     fn choose(&mut self, g: &Game, seat: u8) -> Option<Mv> {
         // Lazily learn the opponent's layout habits from the board in use.
-        // Opponent bots default to the flag-defending layout.
+        // Model the same generator this bot uses: flag-defending on the
+        // two-player map, heuristic elsewhere.
         if self.setup_strength > 0.0 && self.setup_prior.is_none() {
             let b = g.b.clone();
-            // Default PimcBot.layout() uses heuristic_layout(style 1), so the
-            // prior must model that generator, not defensive_layout.
+            let use_def = self.defensive_layout
+                || (self.auto_defensive && b.kind == MapKind::Two);
             let prior = SetupPrior::learn(
                 &b,
-                |bd, p, r| junqi_core::heuristic_layout(bd, p, r, 1),
+                move |bd, p, r| {
+                    if use_def {
+                        junqi_core::defensive_layout(bd, p, r)
+                    } else {
+                        junqi_core::heuristic_layout(bd, p, r, 1)
+                    }
+                },
                 40,
                 self.setup_strength,
             );
@@ -405,45 +476,16 @@ impl Bot for PimcBot {
         }
         // 2. Score every sample. The samples are independent, so this is the
         // one place where one move can use all cores.
-        let all: Vec<Vec<f32>> = {
-            let nth = self.threads.clamp(1, samples as usize);
-            let w = &self.w;
-            if nth <= 1 {
-                dets.iter()
-                    .map(|d| score_sample(d, seat, team, &moves, w, depth, quiet))
-                    .collect()
-            } else {
-                let per = (samples as usize).div_ceil(nth);
-                std::thread::scope(|sc| {
-                    let mut hs = Vec::new();
-                    for t in 0..nth {
-                        let lo = t * per;
-                        let hi = ((t + 1) * per).min(samples as usize);
-                        if lo >= hi {
-                            continue;
-                        }
-                        let dets = &dets;
-                        let moves = &moves;
-                        hs.push((
-                            lo,
-                            sc.spawn(move || {
-                                dets[lo..hi]
-                                    .iter()
-                                    .map(|d| score_sample(d, seat, team, moves, w, depth, quiet))
-                                    .collect::<Vec<_>>()
-                            }),
-                        ));
-                    }
-                    let mut out: Vec<Vec<f32>> = vec![Vec::new(); samples as usize];
-                    for (lo, h) in hs {
-                        for (k, s) in h.join().expect("sample thread").into_iter().enumerate() {
-                            out[lo + k] = s;
-                        }
-                    }
-                    out
-                })
-            }
-        };
+        let all = score_samples(
+            &dets,
+            seat,
+            team,
+            &moves,
+            &self.w,
+            depth,
+            quiet,
+            self.threads,
+        );
         // 3. Turn per sample scores into the final ranking.
         let mut total = vec![0.0f32; n];
         let mut votes = vec![0u32; n];
@@ -515,8 +557,14 @@ impl Bot for PimcBot {
         if self.fixed_layout {
             return junqi_core::heuristic_layout(b, seat, rng, 1);
         }
+        let use_def = self.defensive_layout
+            || if self.defensive_mix > 0.0 {
+                rng.unit() < self.defensive_mix
+            } else {
+                self.auto_defensive && b.kind == MapKind::Two
+            };
         let gen = |rng: &mut Rng| -> Vec<(u32, u8)> {
-            if self.defensive_layout {
+            if use_def {
                 junqi_core::defensive_layout(b, seat, rng)
             } else {
                 junqi_core::heuristic_layout(b, seat, rng, 1)
@@ -649,6 +697,36 @@ mod tests {
             let mv = bot.choose(&g, 0).expect("a move");
             assert_ne!(mv.to, plt, "depth {} eats the bait {:?}", depth, mv);
         }
+    }
+
+    #[test]
+    fn default_layout_guards_the_flag_on_the_two_player_map() {
+        let two = Board::new(MapKind::Two);
+        let mut bot = PimcBot::new(7, Weights::default(), 2, 4);
+        assert!(bot.auto_defensive);
+        let l = bot.layout(&two, 0, &mut Rng::new(3));
+        assert!(validate(&two, 0, &l).is_ok());
+        let flag = l.iter().find(|&&(_, c)| c == FLAG).unwrap().0;
+        let guards = two.road[flag as usize]
+            .iter()
+            .filter(|&&n| {
+                l.iter()
+                    .any(|&(m, c)| m == n && (c == MINE || c == BOMB))
+            })
+            .count();
+        assert!(guards >= 2, "flag has {} guards", guards);
+    }
+
+    #[test]
+    fn auto_defensive_is_off_on_the_four_player_map() {
+        let four = Board::new(MapKind::Four);
+        let mut a = PimcBot::new(7, Weights::default(), 2, 4);
+        let mut b = PimcBot::new(7, Weights::default(), 2, 4);
+        b.auto_defensive = false;
+        let lax = a.layout(&four, 0, &mut Rng::new(5));
+        let lb = b.layout(&four, 0, &mut Rng::new(5));
+        assert_eq!(lax, lb, "four-player layout must ignore auto_defensive");
+        assert!(validate(&four, 0, &lax).is_ok());
     }
 
     #[test]

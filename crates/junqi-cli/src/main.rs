@@ -210,6 +210,23 @@ fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
             b.defensive_layout = true;
             Box::new(b)
         }
+        // Old baseline: heuristic layout on every map. `pimc2` now switches
+        // to the flag-defending layout on the two-player map.
+        "pimc2hm" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.auto_defensive = false;
+            Box::new(b)
+        }
+        "pimc2mix" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.defensive_mix = 0.5;
+            Box::new(b)
+        }
+        "pimc2mix75" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.defensive_mix = 0.75;
+            Box::new(b)
+        }
 
         other => panic!("unknown bot {}", other),
     }

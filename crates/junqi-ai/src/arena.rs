@@ -1,8 +1,10 @@
 //! Head to head games, used for benchmarks and for training.
 //!
-//! Matches are played in *pairs*: both games of a pair use the same two
-//! layouts and only swap the seats. That removes most of the luck of one
-//! layout, which matters a lot because a match is only a few dozen games.
+//! Matches are played in *pairs*: each bot contributes one north and one
+//! south layout, and the two games swap which bot sits in which seat. Each
+//! bot's seat-specific pattern is therefore held constant across the pair,
+//! which removes most of the luck of one layout. This matters a lot because
+//! a match is only a few dozen games.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -102,9 +104,10 @@ pub fn play_game(
     max_ply: u32,
 ) -> GameResult {
     let board = Arc::new(Board::new(map));
-    let mut rng = Rng::new(seed);
-    let la = a.layout(&board, 0, &mut rng);
-    let lb = b.layout(&board, 2, &mut rng);
+    let mut ra = Rng::new(seed ^ 0xA);
+    let mut rb = Rng::new(seed ^ 0xB);
+    let la = a.layout(&board, 0, &mut ra);
+    let lb = b.layout(&board, 2, &mut rb);
     play_with(a, b, map, vis, &la, &lb, max_ply)
 }
 
@@ -119,10 +122,12 @@ pub fn play_game4(
     max_ply: u32,
 ) -> GameResult {
     let board = Arc::new(Board::new(MapKind::Four));
-    let mut rng = Rng::new(seed);
     let mut g = Game::with_seats(board.clone(), vis, [true; 4]);
     let bots: [&mut dyn Bot; 4] = [s0, s1, s2, s3];
     for p in 0..4usize {
+        // One rng stream per seat: a bot's layout must not depend on how many
+        // random numbers an earlier seat happened to draw.
+        let mut rng = Rng::new(seed ^ (p as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let l = bots[p].layout(&board, p as u8, &mut rng);
         for (n, c) in l {
             g.force_place(p as u8, n, c);
@@ -194,19 +199,33 @@ pub fn match_bots<'x>(
     let mut st = MatchStats::default();
     let mut done = 0;
     let mut pair = 0u64;
+    // A bot's layout must not depend on how many random numbers the opponent
+    // drew. Generate each bot's north/south layouts from its own seed, so
+    // both games of a pair are reproducible functions of the pair seed and
+    // only the seats (and therefore the seat-specific layouts) are swapped.
+    // North and south deliberately share one seed: the same layout *draw* is
+    // rendered for both seats, so a pair also controls the layout luck itself.
+    let layout_seed = |tag: u64| seed ^ tag.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     while done < games {
-        // Both games of a pair draw their layouts from the same seed, so the
-        // pair differs only in who sits north.
         let pair_seed = seed + pair * 7919;
+        let mut ra_n = Rng::new(layout_seed(pair_seed ^ 0xA));
+        let mut ra_s = Rng::new(layout_seed(pair_seed ^ 0xA));
+        let mut rb_n = Rng::new(layout_seed(pair_seed ^ 0xB));
+        let mut rb_s = Rng::new(layout_seed(pair_seed ^ 0xB));
+        let la_n = a.layout(&board, 0, &mut ra_n);
+        let la_s = a.layout(&board, 2, &mut ra_s);
+        let lb_n = b.layout(&board, 0, &mut rb_n);
+        let lb_s = b.layout(&board, 2, &mut rb_s);
         for swap in [false, true] {
             if done >= games {
                 break;
             }
-            let mut rng = Rng::new(pair_seed);
-            let (x, y) = if swap { (&mut *b, &mut *a) } else { (&mut *a, &mut *b) };
-            let l0 = x.layout(&board, 0, &mut rng);
-            let l2 = y.layout(&board, 2, &mut rng);
-            let r = play_with(x, y, map, vis, &l0, &l2, max_ply);
+            let (x, y, l0, l2) = if swap {
+                (&mut *b, &mut *a, &lb_n, &la_s)
+            } else {
+                (&mut *a, &mut *b, &la_n, &lb_s)
+            };
+            let r = play_with(x, y, map, vis, l0, l2, max_ply);
             st.games += 1;
             st.plies += r.plies;
             match r.reason {
