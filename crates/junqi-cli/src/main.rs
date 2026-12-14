@@ -345,20 +345,43 @@ fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
         // list.
         _ => {
             if let Some(rest) = kind.strip_prefix("pimc") {
-                if let Some((d, s)) = rest.split_once('s') {
-                    // `m` = late-move reductions, `w<k>` = root width.
-                    let (s, lmr) = match s.strip_suffix('m') {
-                        Some(s) => (s, true),
-                        None => (s, false),
-                    };
-                    let (samples, width) = match s.split_once('w') {
-                        Some((s, k)) => (s, k.parse::<usize>().unwrap_or(0)),
-                        None => (s, 0),
-                    };
-                    if let (Ok(depth), Ok(samples)) = (d.parse::<u32>(), samples.parse::<u32>()) {
-                        let mut b = PimcBot::new(seed, w, depth.max(1), samples.max(1));
+                if let Some((d, rest)) = rest.split_once('s') {
+                    // `pimc<depth>s<samples>` plus optional tags in any order:
+                    // `m` = late-move reductions, `w<k>` = root width,
+                    // `e<k>` = search one ply deeper once at most k enemy
+                    // pieces are still unrevealed.
+                    let bytes = rest.as_bytes();
+                    let mut i = 0;
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    let samples: u32 = rest[..i].parse().unwrap_or(0);
+                    let mut width = 0usize;
+                    let mut endgame = 0usize;
+                    let mut lmr = false;
+                    while i < bytes.len() {
+                        let tag = bytes[i];
+                        i += 1;
+                        let start = i;
+                        while i < bytes.len() && bytes[i].is_ascii_digit() {
+                            i += 1;
+                        }
+                        let v: usize = rest[start..i].parse().unwrap_or(0);
+                        match tag {
+                            b'w' => width = v,
+                            b'e' => endgame = v,
+                            b'm' => lmr = true,
+                            _ => {}
+                        }
+                    }
+                    if let (Ok(depth), true) = (d.parse::<u32>(), samples > 0) {
+                        let depth = depth.max(1);
+                        let mut b = PimcBot::new(seed, w, depth, samples);
                         b.root_width = width;
                         b.lmr = lmr;
+                        if endgame > 0 {
+                            b.endgame = Some((endgame, depth + 1));
+                        }
                         return Box::new(b);
                     }
                 }
