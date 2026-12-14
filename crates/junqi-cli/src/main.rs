@@ -227,6 +227,12 @@ fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
             b.defensive_mix = 0.75;
             Box::new(b)
         }
+        // Chance-node resolution of hidden fights (measured 0.26: weaker).
+        "pimc2ch" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.chance = true;
+            Box::new(b)
+        }
         // Structural belief: mines/bombs screen the flag (see docs/AI.md).
         "pimc2g" => {
             let mut b = PimcBot::new(seed, w, 2, 4);

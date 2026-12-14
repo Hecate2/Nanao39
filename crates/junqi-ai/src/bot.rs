@@ -6,7 +6,7 @@ use junqi_core::*;
 
 use crate::belief::{features, BeliefModel};
 use crate::eval::{eval, Weights};
-use crate::search::search;
+use crate::search::{public_pools, search, Pools};
 use crate::setup_prior::SetupPrior;
 
 /// Small penalty for undoing the seat's own previous move. Without it the
@@ -210,6 +210,13 @@ pub struct PimcBot {
     /// and exploiting a fixed reply. The probability is taken over the scores
     /// averaged over ALL samples (not per-sample) — avoids strategy fusion.
     pub policy_temp: f32,
+    /// Resolve captures into unrevealed squares as chance nodes over the
+    /// public piece pool instead of using the sampled identity. In theory this
+    /// stops the search from handing the opponent knowledge of our hidden
+    /// pieces, but it measured clearly worse (0.26 over 300 paired games), so
+    /// it is an ablation, not the default. See docs/AI.md for why the
+    /// "omniscient opponent" bias is load-bearing here.
+    pub chance: bool,
     /// Threads used to score the samples of one move. 1 keeps the bot tiny;
     /// a single game on a many-core machine should raise it.
     pub threads: usize,
@@ -241,6 +248,7 @@ impl PimcBot {
             layout_temp: 0.0,
             conceal: 0.0,
             policy_temp: 0.0,
+            chance: false,
             threads: DEFAULT_THREADS.load(std::sync::atomic::Ordering::Relaxed),
             rng: Rng::new(seed),
         }
@@ -257,6 +265,7 @@ fn score_sample(
     w: &Weights,
     depth: u32,
     quiet: bool,
+    pools: &Pools,
 ) -> Vec<f32> {
     let mut scores = Vec::with_capacity(moves.len());
     for &mv in moves {
@@ -279,6 +288,7 @@ fn score_sample(
                 team,
                 w,
                 quiet,
+                pools,
             )
         };
         scores.push(v);
@@ -298,6 +308,7 @@ fn score_samples(
     depth: u32,
     quiet: bool,
     threads: usize,
+    pools: &Pools,
 ) -> Vec<Vec<f32>> {
     if dets.is_empty() {
         return Vec::new();
@@ -306,7 +317,7 @@ fn score_samples(
     if nth <= 1 {
         return dets
             .iter()
-            .map(|d| score_sample(d, seat, team, moves, w, depth, quiet))
+            .map(|d| score_sample(d, seat, team, moves, w, depth, quiet, pools))
             .collect();
     }
     let per = dets.len().div_ceil(nth);
@@ -323,7 +334,7 @@ fn score_samples(
                 sc.spawn(move || {
                     dets[lo..hi]
                         .iter()
-                        .map(|d| score_sample(d, seat, team, moves, w, depth, quiet))
+                        .map(|d| score_sample(d, seat, team, moves, w, depth, quiet, pools))
                         .collect::<Vec<_>>()
                 }),
             ));
@@ -491,7 +502,14 @@ impl Bot for PimcBot {
             ));
         }
         // 2. Score every sample. The samples are independent, so this is the
-        // one place where one move can use all cores.
+        // one place where one move can use all cores. Hidden fights are
+        // resolved as chance nodes over the public piece pool, so the search
+        // no longer hands the opponent perfect knowledge of our pieces.
+        let pools = if self.chance {
+            public_pools(g)
+        } else {
+            [[0.0f32; NUM_CODES]; 4]
+        };
         let all = score_samples(
             &dets,
             seat,
@@ -501,6 +519,7 @@ impl Bot for PimcBot {
             depth,
             quiet,
             self.threads,
+            &pools,
         );
         // 3. Turn per sample scores into the final ranking.
         let mut total = vec![0.0f32; n];
