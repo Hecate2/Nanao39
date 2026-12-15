@@ -364,11 +364,12 @@ pub fn terms_t(g: &Game, team: u8, w: &Weights, tbl: &PosTable) -> Terms {
         // Common case (the default weights): only material and position.
         let mat = &w.mat;
         let center = w.center;
-        for i in 0..b.n {
+        let mut occ = g.pieces[0];
+        for p in 1..4usize {
+            occ = occ.or(g.pieces[p]);
+        }
+        for i in occ.iter() {
             let c = code[i];
-            if c == EMPTY {
-                continue;
-            }
             let p = owner[i];
             let mine_team = teams[p as usize];
             let h = b.home[i];
@@ -397,11 +398,12 @@ pub fn terms_t(g: &Game, team: u8, w: &Weights, tbl: &PosTable) -> Terms {
             }
         }
     } else {
-        for i in 0..b.n {
+        let mut occ = g.pieces[0];
+        for p in 1..4usize {
+            occ = occ.or(g.pieces[p]);
+        }
+        for i in occ.iter() {
             let c = code[i];
-            if c == EMPTY {
-                continue;
-            }
             let p = owner[i];
             let mine_team = teams[p as usize];
             let own = mine_team == team;
