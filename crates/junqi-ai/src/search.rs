@@ -282,13 +282,16 @@ pub fn quiesce_t(
         Status::Draw => return 0.0,
         Status::Playing => {}
     }
-    let stand = eval_t(g, team, w, tbl);
     if q == 0 {
-        return stand;
+        return eval_t(g, team, w, tbl);
     }
+    // Flip to the side to move before evaluating: the old order evaluated the
+    // position from `team`'s view and then immediately discarded it in the
+    // negamax call for the opponent, paying one full eval per leaf twice.
     if g.teams[g.turn as usize] != team {
         return -quiesce_t(g, q, -beta0, -alpha0, 1 - team, w, tbl);
     }
+    let stand = eval_t(g, team, w, tbl);
     let mut alpha = if stand > alpha0 { stand } else { alpha0 };
     if alpha >= beta0 {
         return stand;
