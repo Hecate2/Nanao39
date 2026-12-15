@@ -43,6 +43,12 @@ pub trait Bot: Send {
     fn layout(&mut self, b: &Board, seat: u8, rng: &mut Rng) -> Vec<(u32, u8)> {
         junqi_core::defensive_layout(b, seat, rng)
     }
+
+    /// The latest decision as the bot itself scored it, if the bot records
+    /// one. Used only for post-game attribution; never by the game rules.
+    fn decision_report(&self) -> Option<DecisionReport> {
+        None
+    }
 }
 
 pub struct RandomBot {
@@ -148,6 +154,52 @@ pub static DEFAULT_THREADS: std::sync::atomic::AtomicUsize =
 /// Set the thread count that every bot created afterwards will use.
 pub fn set_default_threads(n: usize) {
     DEFAULT_THREADS.store(n.max(1), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// What a sampled-search bot thought about one root move when it decided.
+/// Recorded for post-game analysis only; it never changes the choice.
+#[derive(Clone, Debug)]
+pub struct MoveEval {
+    pub mv: Mv,
+    /// Final selection key (mean sample score plus any optional prior/value
+    /// terms and concealment penalty).
+    pub key: f32,
+    /// Mean raw sample score before those optional terms.
+    pub mean: f32,
+    pub min: f32,
+    pub max: f32,
+    /// Samples in which this move was the best root move.
+    pub best_count: u32,
+}
+
+/// What the sampled worlds thought was on the chosen move's target square
+/// before the move. Analysis only; recording it never changes the choice.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TargetPreview {
+    pub empty: u32,
+    pub enemy: u32,
+    /// Among sampled enemy targets: attacker wins / loses / both die / flag.
+    pub win: u32,
+    pub lose: u32,
+    pub trade: u32,
+    pub flag: u32,
+    pub other: u32,
+}
+
+/// The decision as the bot itself saw it: its root legal moves and the
+/// scores of the sampled worlds it used. `chosen` is at the maximum `key`
+/// unless a mixing temperature picked a worse-scoring move.
+#[derive(Clone, Debug)]
+pub struct DecisionReport {
+    pub seat: u8,
+    pub samples: u32,
+    pub depth: u32,
+    pub moves: Vec<MoveEval>,
+    pub chosen: Mv,
+    pub chosen_key: f32,
+    pub best_key: f32,
+    pub chosen_best_count: u32,
+    pub target: TargetPreview,
 }
 
 pub struct PimcBot {
@@ -296,6 +348,8 @@ pub struct PimcBot {
     /// be measured, and the point is to spend the saved time elsewhere.
     pub lmr: bool,
     pub rng: Rng,
+    /// Filled by every `choose`; read through `Bot::decision_report`.
+    pub last_report: Option<DecisionReport>,
 }
 
 impl PimcBot {
@@ -341,6 +395,7 @@ impl PimcBot {
             root_width: 0,
             lmr: false,
             rng: Rng::new(seed),
+            last_report: None,
         }
     }
 }
@@ -597,6 +652,7 @@ impl Bot for PimcBot {
     }
 
     fn choose(&mut self, g: &Game, seat: u8) -> Option<Mv> {
+        self.last_report = None;
         // Lazily learn the opponent's layout habits from the board in use.
         // Model the same generator this bot uses: flag-defending on the
         // two-player map, heuristic elsewhere.
@@ -840,31 +896,34 @@ impl Bot for PimcBot {
                 }
             }
         }
-        let key = |i: usize| {
-            let mut k = match decide {
-                Decide::Mean => total[i] - conceal[i],
-                Decide::Vote => votes[i] as f32,
-                Decide::Rank => ranks[i],
-                Decide::Optimistic(_) => top_sum[i] - conceal[i],
-            };
-            // The prior and the value net work in evaluation units, so they
-            // only make sense for the aggregations that average scores.
-            if matches!(decide, Decide::Mean | Decide::Optimistic(_)) {
-                if !prior_logit.is_empty() {
-                    k += prior_w * prior_logit[i];
+        let keys: Vec<f32> = (0..n)
+            .map(|i| {
+                let mut k = match decide {
+                    Decide::Mean => total[i] - conceal[i],
+                    Decide::Vote => votes[i] as f32,
+                    Decide::Rank => ranks[i],
+                    Decide::Optimistic(_) => top_sum[i] - conceal[i],
+                };
+                // The prior and the value net work in evaluation units, so they
+                // only make sense for the aggregations that average scores.
+                if matches!(decide, Decide::Mean | Decide::Optimistic(_)) {
+                    if !prior_logit.is_empty() {
+                        k += prior_w * prior_logit[i];
+                    }
+                    k += value_w * vterm[i];
                 }
-                k += value_w * vterm[i];
-            }
-            k
-        };
+                k
+            })
+            .collect();
         let mut bi = 0;
         let mut bv = f32::NEG_INFINITY;
         for i in 0..n {
-            if key(i) > bv + 0.001 {
-                bv = key(i);
+            if keys[i] > bv + 0.001 {
+                bv = keys[i];
                 bi = i;
             }
         }
+        let mut final_idx = bi;
         if self.policy_temp > 0.0 && n > 1 {
             // Mixed strategy among *near-best* moves only. DeepNash's value
             // of mixing is unpredictability, not playing bad moves: softmaxing
@@ -873,13 +932,13 @@ impl Bot for PimcBot {
             // each weighted uniformly-ish by score. This keeps a small, strong
             // set of replies and hides which one we pick.
             let eligible: Vec<usize> = (0..n)
-                .filter(|&i| bv - key(i) <= self.policy_temp)
+                .filter(|&i| bv - keys[i] <= self.policy_temp)
                 .collect();
             if eligible.len() > 1 {
                 let mut weights = Vec::with_capacity(eligible.len());
                 let mut sum = 0.0f32;
                 for &i in &eligible {
-                    let w = ((key(i) - bv) / self.policy_temp).exp(); // in (0,1]
+                    let w = ((keys[i] - bv) / self.policy_temp).exp(); // in (0,1]
                     weights.push(w);
                     sum += w;
                 }
@@ -888,13 +947,80 @@ impl Bot for PimcBot {
                     for (k, &i) in eligible.iter().enumerate() {
                         pick -= weights[k];
                         if pick < 0.0 {
-                            return Some(moves[i]);
+                            final_idx = i;
+                            break;
                         }
                     }
                 }
             }
         }
-        Some(moves[bi])
+        // Record the decision as seen by the bot (analysis only).
+        let sample_best: Vec<f32> = all
+            .iter()
+            .map(|sc| sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max))
+            .collect();
+        let mut evals = Vec::with_capacity(n);
+        for i in 0..n {
+            let (mut sum, mut lo, mut hi, mut best_count) =
+                (0.0f32, f32::INFINITY, f32::NEG_INFINITY, 0u32);
+            for (s, sc) in all.iter().enumerate() {
+                let v = sc[i];
+                sum += v;
+                lo = lo.min(v);
+                hi = hi.max(v);
+                if v >= sample_best[s] - 0.0001 {
+                    best_count += 1;
+                }
+            }
+            let cnt = all.len().max(1) as f32;
+            evals.push(MoveEval {
+                mv: moves[i],
+                key: keys[i],
+                mean: sum / cnt,
+                min: lo,
+                max: hi,
+                best_count,
+            });
+        }
+        let chosen = moves[final_idx];
+        let chosen_key = keys[final_idx];
+        let chosen_best_count = evals[final_idx].best_count;
+        let mut target = TargetPreview::default();
+        let att = g.code[chosen.from as usize];
+        for d in &dets {
+            let to = chosen.to as usize;
+            let c = d.code[to];
+            if c == EMPTY {
+                target.empty += 1;
+            } else if d.owner[to] != NOBODY && d.teams[d.owner[to] as usize] != team {
+                target.enemy += 1;
+                match fight(att, c) {
+                    Fight::AttackerWins => target.win += 1,
+                    Fight::DefenderWins => target.lose += 1,
+                    Fight::BothDie => target.trade += 1,
+                    Fight::FlagTaken => target.flag += 1,
+                    Fight::Moved => target.other += 1,
+                }
+            } else {
+                target.other += 1;
+            }
+        }
+        self.last_report = Some(DecisionReport {
+            seat,
+            samples: all.len() as u32,
+            depth,
+            moves: evals,
+            chosen,
+            chosen_key,
+            best_key: bv,
+            chosen_best_count,
+            target,
+        });
+        Some(chosen)
+    }
+
+    fn decision_report(&self) -> Option<DecisionReport> {
+        self.last_report.clone()
     }
 
     /// Sample a few layouts and keep the one with the best structure.
@@ -1078,6 +1204,46 @@ mod tests {
                 assert!(four.local_row(n) <= 2);
             }
         }
+    }
+
+    #[test]
+    fn decision_report_matches_the_chosen_move_and_samples() {
+        let mut g = game();
+        let plt = g.b.node(2, 5, 2);
+        let cic = g.b.node(2, 4, 2);
+        let ours = g.b.node(2, 5, 1);
+        g.force_place(2, plt, PLT);
+        g.force_place(2, cic, CIC);
+        g.force_place(0, ours, CIC);
+        g.turn = 0;
+        let mut bot = PimcBot::new(1, Weights::default(), 2, 4);
+        let mv = bot.choose(&g, 0).expect("a move");
+        let r = bot.decision_report().expect("sampled bots report their decision");
+        assert_eq!(r.seat, 0);
+        assert_eq!(r.depth, 2);
+        assert_eq!(r.samples, 4);
+        assert_eq!(r.chosen, mv);
+        assert_eq!(r.moves.len(), g.moves_for(0).len());
+        let chosen = r
+            .moves
+            .iter()
+            .find(|m| m.mv.from == mv.from && m.mv.to == mv.to)
+            .expect("chosen move in report");
+        assert!((chosen.key - r.chosen_key).abs() < 0.001);
+        assert_eq!(chosen.best_count, r.chosen_best_count);
+        let max_key = r
+            .moves
+            .iter()
+            .map(|m| m.key)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!((r.best_key - max_key).abs() < 0.001);
+        let t = r.target;
+        assert_eq!(
+            t.empty + t.enemy + t.other,
+            r.samples,
+            "every sampled world classifies the target once"
+        );
+        assert!(t.enemy >= t.win + t.lose + t.trade + t.flag);
     }
 
     #[test]

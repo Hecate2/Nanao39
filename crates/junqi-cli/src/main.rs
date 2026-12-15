@@ -557,6 +557,8 @@ fn main() {
         "train" => train_nets(&args),
         "why" => why(&args),
         "deception" => deception(&args),
+        "review" => review(&args),
+        "audit" => audit_games(&args),
         "play" => play(&args),
         "adapter" => adapter::run(),
         _ => {
@@ -568,6 +570,8 @@ fn main() {
             println!("  train  [--games N] [--epochs N] [--map two|four]  (train the move prior + value net)");
             println!("  why    [--games N] [--bot BOT] [--map two|four]   (describe what the engine does)");
             println!("  deception [--games N] [--map two|four]   (measure how predictable each bot's layout is)");
+            println!("  review [--games N] [--seed S] [--bot-a B] [--bot-b B]  (four-player game log)");
+            println!("  audit  [--games N] [--seed S] [--bot-a B] [--bot-b B]  (attribute suspicious decisions)");
             println!("  play   [--map two|four] [--vis dark|all] [--seat 0|2] [--bot pimc]");
             println!("  adapter   JSON line protocol on stdin/stdout (see docs/ADAPTER.md)");
         }
@@ -1055,6 +1059,794 @@ fn why(args: &[String]) {
         let s: u32 = first_blood.iter().sum();
         println!("  首次吃子的手数  {:.1}", s as f32 / first_blood.len() as f32);
     }
+}
+
+/// Human-readable label for a board node: camp+local row/col (e.g. N23) or
+/// centre coordinate C(x,y). Observation only.
+fn node_label(b: &Board, n: u32) -> String {
+    let home = b.home[n as usize];
+    if home >= 0 {
+        let k = (n as i32 - b.camp_base[home as usize]) as usize;
+        let camp = ["N", "E", "S", "W"][home as usize];
+        format!("{}{}{}", camp, k / 5 + 1, k % 5 + 1)
+    } else {
+        format!("C({},{})", b.x[n as usize], b.y[n as usize])
+    }
+}
+
+/// Play a full-visibility four-player game with dark-information bots and
+/// print the true move log, flag captures and immediate flag threats. This is
+/// an observation/explanation aid: the bots still only see their own seat.
+fn review(args: &[String]) {
+    let games: u32 = num(args, "--games", 1);
+    let seed0: u64 = num(args, "--seed", 101);
+    let max_ply: u32 = num(args, "--max-ply", 400);
+    let ka = arg(args, "--bot-a", "pimc");
+    let kb = arg(args, "--bot-b", "pimc");
+    let why = args.iter().any(|a| a == "--why");
+    let mut known_suicides = 0u32;
+    let mut lost_attacks = 0u32;
+    let mut plies = 0u32;
+    let mut missed_flags = 0u32;
+    let mut threat_turns = 0u32;
+    let mut forced_turns = 0u32;
+    let mut def_avail_turns = 0u32;
+    let mut def_taken_turns = 0u32;
+    let mut ally_avail_turns = 0u32;
+    let mut ally_taken_turns = 0u32;
+    let mut real_misses = 0u32;
+    for gi in 0..games {
+        let seed = seed0 + gi as u64 * 17;
+        let board = Arc::new(Board::new(MapKind::Four));
+        let mut g = Game::with_seats(board.clone(), Visibility::Dark, [true; 4]);
+        let kinds = [ka.as_str(), kb.as_str(), ka.as_str(), kb.as_str()];
+        let mut bots: Vec<Box<dyn Bot>> = (0..4)
+            .map(|p| make(kinds[p], seed + 100 * p as u64))
+            .collect();
+        for p in 0..4usize {
+            let mut rng = Rng::new(seed ^ (p as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let l = bots[p].layout(&board, p as u8, &mut rng);
+            for (n, c) in l {
+                g.force_place(p as u8, n, c);
+            }
+        }
+        println!(
+            "===== game {} seed {}  N/S={} vs E/W={} =====",
+            gi, seed, ka, kb
+        );
+        for p in 0..4u8 {
+            let flag = (0..g.b.n).find(|&i| g.owner[i] == p && g.code[i] == FLAG);
+            if let Some(f) = flag {
+                println!(
+                    "  seat {} (team {}) flag {}",
+                    p,
+                    g.teams[p as usize],
+                    node_label(&g.b, f as u32)
+                );
+            }
+        }
+        let mut ply = 0u32;
+        let mut wrng = Rng::new(seed ^ 0xA5A5_5A5A_1234_5678);
+        while g.status == Status::Playing && ply < max_ply {
+            let seat = g.turn;
+            let team = g.teams[seat as usize];
+            let before_threats = team_flag_threats(&g, team);
+            let defenses = if before_threats.is_empty() {
+                Vec::new()
+            } else {
+                team_defenses(&g, seat)
+            };
+            let ally_threat = before_threats.iter().any(|&(_, vic, _)| vic != seat);
+            let can_take_flag = flag_captures(&g, seat);
+            let mv = match bots[seat as usize].choose(&g, seat) {
+                Some(m) => m,
+                None => {
+                    println!("  seat {} has no move", seat);
+                    break;
+                }
+            };
+            let piece = g.code[mv.from as usize];
+            let took_flag = can_take_flag
+                .iter()
+                .any(|m| m.from == mv.from && m.to == mv.to);
+            let missed_flag = !can_take_flag.is_empty() && !took_flag;
+            let defended = defenses.iter().any(|m| m.from == mv.from && m.to == mv.to);
+            let mut real_miss = false;
+            if !before_threats.is_empty() && !defenses.is_empty() && !defended && !took_flag {
+                let mut c = g.clone_light();
+                c.turn = seat;
+                c.apply(mv);
+                real_miss = team_flag_threats(&c, team)
+                    .iter()
+                    .any(|&(att, _, _)| !team_turn_before(&g, seat, att));
+            }
+            if missed_flag {
+                missed_flags += 1;
+            }
+            if real_miss {
+                real_misses += 1;
+            }
+            if !before_threats.is_empty() {
+                threat_turns += 1;
+                if defenses.is_empty() {
+                    forced_turns += 1;
+                } else {
+                    def_avail_turns += 1;
+                    if ally_threat {
+                        ally_avail_turns += 1;
+                    }
+                    if defended || took_flag {
+                        def_taken_turns += 1;
+                        if ally_threat {
+                            ally_taken_turns += 1;
+                        }
+                    }
+                }
+                let desc: Vec<String> = before_threats
+                    .iter()
+                    .map(|&(att, vic, m)| {
+                        let known = g.visible(seat, m.from as usize) == g.code[m.from as usize];
+                        format!(
+                            "seat {} 军旗<-s{}({}) {}@{}",
+                            vic,
+                            att,
+                            if known { "威胁子已知" } else { "威胁子未知" },
+                            NAMES[g.code[m.from as usize] as usize],
+                            node_label(&g.b, m.from)
+                        )
+                    })
+                    .collect();
+                println!("    [告急] 行动前 {}；真实可解围着法 {} 个", desc.join("; "), defenses.len());
+                let show: Vec<String> = defenses
+                    .iter()
+                    .take(3)
+                    .map(|m| format!("{} {}->{}", NAMES[g.code[m.from as usize] as usize], node_label(&g.b, m.from), node_label(&g.b, m.to)))
+                    .collect();
+                if defenses.is_empty() {
+                    println!("    [防守] 没有着法能立即解除威胁");
+                } else if defended || took_flag {
+                    println!("    [防守] 走了可解围着法: {}", show.join(", "));
+                } else if real_miss {
+                    println!("    !!! [漏防] 有 {} 个可解围着法却走别的: {}", defenses.len(), show.join(", "));
+                } else {
+                    println!("    [待援] 未立即解围，但我方后续回合仍可补防: {}", show.join(", "));
+                }
+            }
+            let enemy_there = g.owner[mv.to as usize] != NOBODY
+                && g.teams[g.owner[mv.to as usize] as usize] != team;
+            let target_floor = if enemy_there { g.rank_floor(seat, mv.to) } else { 0 };
+            let target_known = g.visible(seat, mv.to as usize);
+            if enemy_there {
+                let dead = if target_known == MINE {
+                    piece != ENG
+                } else if target_known == FLAG {
+                    false
+                } else {
+                    piece != BOMB && rank(piece) > 0 && target_floor > rank(piece)
+                };
+                if dead {
+                    known_suicides += 1;
+                    println!(
+                        "    !!! [已知送死] 我方{}打公开信息已知更强的目标格（至少{}）",
+                        NAMES[piece as usize],
+                        if target_known == MINE { "地雷".to_string() } else { NAMES[(target_floor + 3) as usize].to_string() }
+                    );
+                }
+            }
+            if why {
+                let ex = junqi_ai::explain(&g, seat, mv, &Weights::default(), 6, &mut wrng);
+                for l in ex.lines() {
+                    println!("      · {}", l);
+                }
+            }
+            let h = g.apply(mv);
+            plies += 1;
+            if h.fight == Fight::DefenderWins {
+                lost_attacks += 1;
+            }
+            let res = match h.fight {
+                Fight::Moved => String::new(),
+                Fight::AttackerWins => format!("吃掉 {}@{}", NAMES[h.def as usize], node_label(&g.b, mv.to)),
+                Fight::DefenderWins => format!("撞死在 {}（对方 {} 存活）", NAMES[h.def as usize], NAMES[h.def as usize]),
+                Fight::BothDie => format!("与 {} 同归于尽", NAMES[h.def as usize]),
+                Fight::FlagTaken => format!("扛走军旗！淘汰 seat {}", h.def_owner),
+            };
+            println!(
+                "{:>3} s{}(T{}) {} {}->{}  {}",
+                ply + 1,
+                seat,
+                g.teams[seat as usize],
+                NAMES[piece as usize],
+                node_label(&g.b, mv.from),
+                node_label(&g.b, mv.to),
+                res
+            );
+            if missed_flag {
+                println!(
+                    "    !!! 可以直接扛旗却走了别的着法（可扛: {}）",
+                    can_take_flag
+                        .iter()
+                        .map(|m| format!("{}({})->{}", NAMES[g.code[m.from as usize] as usize], node_label(&g.b, m.from), node_label(&g.b, m.to)))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            if g.status != Status::Playing {
+                if let Status::Finished { winner } = g.status {
+                    println!("  finished: winner team {}", winner);
+                } else {
+                    println!("  finished: draw");
+                }
+                break;
+            }
+            // Immediate flag threats after the move.
+            let mut threats: Vec<(u8, u8, Mv)> = Vec::new();
+            for p in 0..4u8 {
+                for m in flag_captures(&g, p) {
+                    let victim = g.owner[m.to as usize];
+                    if victim != NOBODY {
+                        threats.push((p, victim, m));
+                    }
+                }
+            }
+            for (att, vic, m) in &threats {
+                println!(
+                    "    [威胁] seat {}(T{}) 军旗可被 seat {}(T{}) 立即扛走: {}@{}->{}",
+                    vic,
+                    g.teams[*vic as usize],
+                    att,
+                    g.teams[*att as usize],
+                    NAMES[g.code[m.from as usize] as usize],
+                    node_label(&g.b, m.from),
+                    node_label(&g.b, m.to)
+                );
+            }
+            ply += 1;
+        }
+        if g.status == Status::Playing {
+            println!("  stopped at ply {} (playing)", ply);
+        }
+    }
+    println!(
+        "summary: {} games, {} plies, {} lost attacks, {} known-suicidal attacks, {} missed immediate flag captures; \
+threat turns {} (answerable {}, answered {}, last-line skipped {}) forced {}; ally-flag turns answerable {}, answered {}",
+        games,
+        plies,
+        lost_attacks,
+        known_suicides,
+        missed_flags,
+        threat_turns,
+        def_avail_turns,
+        def_taken_turns,
+        real_misses,
+        forced_turns,
+        ally_avail_turns,
+        ally_taken_turns
+    );
+}
+
+fn fmt_side(p: &SideProfile) -> String {
+    format!(
+        "子{} 动{} 大{} 顶{} 炸{} 工{} 雷{} 守{} 步{}",
+        p.pieces, p.mobile, p.big, p.top, p.bombs, p.engineers, p.mines, p.flag_guards, p.mobility
+    )
+}
+
+fn fmt_edge(e: &ForceEdge) -> String {
+    format!(
+        "席{:+} 子{:+} 动{:+} 大{:+} 顶{:+} 炸{:+} 工{:+} 雷{:+} 守{:+} 步{:+}",
+        e.seats,
+        e.pieces,
+        e.mobile,
+        e.big,
+        e.top,
+        e.bombs,
+        e.engineers,
+        e.mines,
+        e.flag_guards,
+        e.mobility
+    )
+}
+
+fn fmt_move(g: &Game, mv: Mv) -> String {
+    format!(
+        "{} {}->{}",
+        NAMES[g.code[mv.from as usize] as usize],
+        node_label(&g.b, mv.from),
+        node_label(&g.b, mv.to)
+    )
+}
+
+fn cause_name(c: Cause) -> &'static str {
+    match c {
+        Cause::PublicTactic => "公开战术失误",
+        Cause::HiddenInfo => "隐藏信息偏差",
+        Cause::OwnDecision => "自身决策聚合",
+        Cause::PositionOrForce => "结构/力量退化",
+        Cause::Outnumbered => "少打多/弱队友",
+    }
+}
+
+#[derive(Default)]
+struct AuditTotals {
+    decisions: u32,
+    plies: u32,
+    significant: u32,
+    causes: [u32; 5],
+    cause_regret: [f64; 5],
+    own_decision: u32,
+    hidden_info: u32,
+    public_tactic: u32,
+    position_or_force: u32,
+    outnumbered: u32,
+    missed_known_flag: u32,
+    missed_hidden_flag: u32,
+    known_suicide: u32,
+    last_line_miss: u32,
+    public_threat_turns: u32,
+    loss_last_engineer: u32,
+    loss_last_bomb: u32,
+    loss_guard_mine: u32,
+    no_report: u32,
+    regret_sum: f64,
+    severe_200: u32,
+    huge_1000: u32,
+    terminal_swing: u32,
+    one_vs_two: u32,
+    weak_ally: u32,
+    fewer_pieces_higher_top: u32,
+    sig_hidden_target: u32,
+    sig_hidden_target_lost: u32,
+    sig_best_hidden_target: u32,
+    sig_hidden_capture_after: u32,
+    sig_hidden_flag_after: u32,
+    sig_sample_outlier: u32,
+    sig_target_enemy: [u32; 3],
+    sig_target_empty: [u32; 3],
+    sig_target_enemy_sampled_win_only: u32,
+    winners: [u32; 2],
+    draws: u32,
+    weight_by_seat: [u32; 4],
+    weight_causes: [[u32; 5]; 4],
+}
+
+/// Post-game audit: replay canonical games while recording both the true
+/// open-information board and each bot's sampled decision report. Prints an
+/// attribution for suspicious decisions and aggregate frequencies. The bots
+/// never receive any of the true-board diagnostics.
+fn audit_games(args: &[String]) {
+    let games: u32 = num(args, "--games", 1);
+    let seed0: u64 = num(args, "--seed", 101);
+    let max_ply: u32 = num(args, "--max-ply", 400);
+    let ka = arg(args, "--bot-a", "pimc");
+    let kb = arg(args, "--bot-b", "pimc");
+    let mut cfg = AuditCfg::default();
+    cfg.true_depth = num(args, "--true-depth", cfg.true_depth);
+    cfg.regret_threshold = num(args, "--regret", cfg.regret_threshold);
+    cfg.pos_threshold = num(args, "--pos", cfg.pos_threshold);
+    let show_all = args.iter().any(|a| a == "--all");
+    let show_moves: usize = num(args, "--moves", 0);
+    let only_ply: u32 = num(args, "--only-ply", 0);
+    let w = Weights::default();
+    let mut tot = AuditTotals::default();
+    for gi in 0..games {
+        let seed = seed0 + gi as u64 * 17;
+        let board = Arc::new(Board::new(MapKind::Four));
+        let mut g = Game::with_seats(board.clone(), Visibility::Dark, [true; 4]);
+        let kinds = [ka.as_str(), kb.as_str(), ka.as_str(), kb.as_str()];
+        let mut bots: Vec<Box<dyn Bot>> = (0..4)
+            .map(|p| make(kinds[p], seed + 100 * p as u64))
+            .collect();
+        for p in 0..4usize {
+            let mut rng = Rng::new(seed ^ (p as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let l = bots[p].layout(&board, p as u8, &mut rng);
+            for (n, c) in l {
+                g.force_place(p as u8, n, c);
+            }
+        }
+        println!(
+            "===== audit game {} seed {}  N/S={} vs E/W={} =====",
+            gi, seed, ka, kb
+        );
+        let mut ply = 0u32;
+        while g.status == Status::Playing && ply < max_ply {
+            let seat = g.turn;
+            let team = g.teams[seat as usize];
+            let ply_now = ply + 1;
+            let mv = match bots[seat as usize].choose(&g, seat) {
+                Some(m) => m,
+                None => {
+                    println!("  stopping ply {}: seat {} has no move", ply_now, seat);
+                    break;
+                }
+            };
+            let report = bots[seat as usize].decision_report();
+            let aud = audit_move(&g, seat, mv, report.as_ref(), &cfg, &w);
+            tot.decisions += 1;
+            tot.weight_by_seat[seat as usize] += 1;
+            tot.regret_sum += aud.true_regret.min(500.0) as f64;
+            if aud.true_chosen.abs() > 100_000.0 || aud.true_best.abs() > 100_000.0 {
+                tot.terminal_swing += 1;
+            }
+            if aud.true_regret >= cfg.regret_threshold {
+                tot.significant += 1;
+                if aud.true_regret >= 200.0 {
+                    tot.severe_200 += 1;
+                }
+                if aud.true_regret >= 1000.0 {
+                    tot.huge_1000 += 1;
+                }
+                if aud.one_vs_two {
+                    tot.one_vs_two += 1;
+                }
+                if aud.weak_ally {
+                    tot.weak_ally += 1;
+                }
+                if aud.fewer_pieces_higher_top {
+                    tot.fewer_pieces_higher_top += 1;
+                }
+                if aud.chosen_hidden_target {
+                    tot.sig_hidden_target += 1;
+                    if aud.chosen_lost_piece {
+                        tot.sig_hidden_target_lost += 1;
+                    }
+                }
+                if aud.true_best_hidden_target {
+                    tot.sig_best_hidden_target += 1;
+                }
+                if aud.hidden_capture_after {
+                    tot.sig_hidden_capture_after += 1;
+                }
+                if aud.hidden_flag_threat_after {
+                    tot.sig_hidden_flag_after += 1;
+                }
+                if let Some(o) = &aud.own {
+                    let outlier = (o.chosen_max > 100_000.0
+                        && o.chosen_mean < o.chosen_max * 0.5)
+                        || (o.chosen_min < -100_000.0
+                            && o.chosen_mean > o.chosen_min * 0.5);
+                    if outlier {
+                        tot.sig_sample_outlier += 1;
+                    }
+                    let bucket = if o.target.enemy == 0 {
+                        0
+                    } else if o.target.enemy == o.samples {
+                        2
+                    } else {
+                        1
+                    };
+                    if aud.chosen_target_enemy {
+                        tot.sig_target_enemy[bucket] += 1;
+                        if o.target.enemy > 0
+                            && o.target.win == o.target.enemy
+                            && o.target.lose == 0
+                            && o.target.trade == 0
+                            && o.target.flag == 0
+                        {
+                            tot.sig_target_enemy_sampled_win_only += 1;
+                        }
+                    } else {
+                        tot.sig_target_empty[bucket] += 1;
+                    }
+                }
+            }
+            if aud.own.is_none() {
+                tot.no_report += 1;
+            }
+            for &c in &aud.causes {
+                let idx = match c {
+                    Cause::PublicTactic => 0,
+                    Cause::HiddenInfo => 1,
+                    Cause::OwnDecision => 2,
+                    Cause::PositionOrForce => 3,
+                    Cause::Outnumbered => 4,
+                };
+                tot.causes[idx] += 1;
+                tot.cause_regret[idx] += aud.true_regret.min(500.0) as f64;
+                tot.weight_causes[seat as usize][idx] += 1;
+            }
+            if aud.causes.contains(&Cause::PublicTactic) {
+                tot.public_tactic += 1;
+            }
+            if aud.causes.contains(&Cause::HiddenInfo) {
+                tot.hidden_info += 1;
+            }
+            if aud.causes.contains(&Cause::OwnDecision) {
+                tot.own_decision += 1;
+            }
+            if aud.causes.contains(&Cause::PositionOrForce) {
+                tot.position_or_force += 1;
+            }
+            if aud.causes.contains(&Cause::Outnumbered) {
+                tot.outnumbered += 1;
+            }
+            if aud.missed_known_flag {
+                tot.missed_known_flag += 1;
+            }
+            if aud.missed_hidden_flag {
+                tot.missed_hidden_flag += 1;
+            }
+            if aud.known_suicide {
+                tot.known_suicide += 1;
+            }
+            if aud.last_line_miss {
+                tot.last_line_miss += 1;
+            }
+            if aud.threat_public {
+                tot.public_threat_turns += 1;
+            }
+            if aud.loss_last_engineer {
+                tot.loss_last_engineer += 1;
+            }
+            if aud.loss_last_bomb {
+                tot.loss_last_bomb += 1;
+            }
+            if aud.loss_guard_mine {
+                tot.loss_guard_mine += 1;
+            }
+
+            if (show_all || aud.suspicious()) && (only_ply == 0 || only_ply == ply_now) {
+                let tag = if aud.suspicious() { "可疑" } else { "通常" };
+                let causes: Vec<&str> = aud.causes.iter().map(|&c| cause_name(c)).collect();
+                let cause_txt = if causes.is_empty() {
+                    "-".to_string()
+                } else {
+                    causes.join("+")
+                };
+                println!(
+                    "  ply {:>3} s{}(T{}) [{}] {} | 归因: {}",
+                    ply_now,
+                    seat,
+                    team,
+                    tag,
+                    fmt_move(&g, mv),
+                    cause_txt
+                );
+                println!(
+                    "      真值: chosen {:+.1} best {:+.1} ({}), regret {:.1}",
+                    aud.true_chosen,
+                    aud.true_best,
+                    fmt_move(&g, aud.true_best_mv),
+                    aud.true_regret
+                );
+                if show_moves > 0 {
+                    if let Some(r) = &report {
+                        let mut ms: Vec<_> = r.moves.iter().collect();
+                        ms.sort_by(|a, b| b.key.partial_cmp(&a.key).unwrap_or(std::cmp::Ordering::Equal));
+                        for m in ms.into_iter().take(show_moves) {
+                            println!(
+                                "      自视着法: {} key {:+.1} mean {:+.1} min {:+.1} max {:+.1} 最优{}/{}",
+                                fmt_move(&g, m.mv),
+                                m.key,
+                                m.mean,
+                                m.min,
+                                m.max,
+                                m.best_count,
+                                r.samples
+                            );
+                        }
+                    }
+                }
+                if let Some(o) = &aud.own {
+                    let alt = o
+                        .best_alt
+                        .as_ref()
+                        .map(|(m, k, mean, min)| {
+                            format!(
+                                "{} key {:+.1} mean {:+.1} min {:+.1}",
+                                fmt_move(&g, *m),
+                                k,
+                                mean,
+                                min
+                            )
+                        })
+                        .unwrap_or_else(|| "无".to_string());
+                    println!(
+                        "      自视目标: 空{} 敌{} (胜{} 负{} 兑{} 旗{} 其它{} 共{}样本)",
+                        o.target.empty,
+                        o.target.enemy,
+                        o.target.win,
+                        o.target.lose,
+                        o.target.trade,
+                        o.target.flag,
+                        o.target.other,
+                        o.samples
+                    );
+                    println!(
+                        "      自视: n={} d={} chosen_key {:+.1} best_key {:+.1} mean {:+.1} min {:+.1} max {:+.1} 样本最优 {}/{} chosen_is_best={} best_alt: {}",
+                        o.samples,
+                        o.depth,
+                        o.chosen_key,
+                        o.best_key,
+                        o.chosen_mean,
+                        o.chosen_min,
+                        o.chosen_max,
+                        o.chosen_best_count,
+                        o.samples,
+                        o.chosen_is_best,
+                        alt
+                    );
+                } else {
+                    println!("      自视: 无决策报告（非采样搜索 bot）");
+                }
+                let own = team as usize;
+                let opp = 1 - own;
+                println!(
+                    "      力量前: 我[{}] 敌[{}] | 对敌差: {}",
+                    fmt_side(&aud.before[own]),
+                    fmt_side(&aud.before[opp]),
+                    fmt_edge(&aud.force_edge_before)
+                );
+                println!(
+                    "      力量后: 我[{}] 敌[{}] | 对敌差: {}",
+                    fmt_side(&aud.after[own]),
+                    fmt_side(&aud.after[opp]),
+                    fmt_edge(&aud.force_edge_after)
+                );
+                println!(
+                    "      静态变化: 子料 {:+.1} 位置 {:+.1} 风险 {:+.1} 旗 {:+.1} 协同 {:+.1}",
+                    aud.terms_delta.material,
+                    aud.terms_delta.position,
+                    aud.terms_delta.risk,
+                    aud.terms_delta.flag,
+                    aud.terms_delta.coop
+                );
+                let mut events: Vec<String> = Vec::new();
+                if aud.can_capture_flag {
+                    events.push(format!(
+                        "可扛旗={} 走扛旗={} 漏已知旗={} 漏隐藏旗={}",
+                        aud.can_capture_flag,
+                        aud.chosen_captures_flag,
+                        aud.missed_known_flag,
+                        aud.missed_hidden_flag
+                    ));
+                }
+                if aud.known_suicide {
+                    events.push("公开已知送死".to_string());
+                }
+                if !aud.threats_before.is_empty() {
+                    events.push(format!(
+                        "旗威胁={} 有解围={} 公开威胁子={} 最后防线漏防={}",
+                        aud.threats_before.len(),
+                        aud.defenses.len(),
+                        aud.threat_public,
+                        aud.last_line_miss
+                    ));
+                }
+                if aud.loss_last_engineer {
+                    events.push("丢最后工兵".to_string());
+                }
+                if aud.loss_last_bomb {
+                    events.push("丢最后炸弹".to_string());
+                }
+                if aud.loss_guard_mine {
+                    events.push("丢旗旁雷".to_string());
+                }
+                if aud.one_vs_two {
+                    events.push("1v2/席位劣势".to_string());
+                }
+                if aud.weak_ally {
+                    events.push("弱队友".to_string());
+                }
+                if aud.fewer_pieces_higher_top {
+                    events.push("子数少但顶子大".to_string());
+                }
+                if aud.chosen_hidden_target {
+                    events.push("打未知军衔敌子".to_string());
+                }
+                if aud.chosen_lost_piece {
+                    events.push("己方减子".to_string());
+                }
+                if aud.chosen_took_piece {
+                    events.push("吃子".to_string());
+                }
+                if aud.true_best_hidden_target {
+                    events.push("真值最优也打未知军衔敌子".to_string());
+                }
+                if aud.hidden_capture_after {
+                    events.push("走后有未知敌子可吃我".to_string());
+                }
+                if aud.hidden_flag_threat_after {
+                    events.push("走后有未知敌子威胁旗".to_string());
+                }
+                if let Some(o) = &aud.own {
+                    let outlier = (o.chosen_max > 100_000.0
+                        && o.chosen_mean < o.chosen_max * 0.5)
+                        || (o.chosen_min < -100_000.0
+                            && o.chosen_mean > o.chosen_min * 0.5);
+                    if outlier {
+                        events.push("采样极值主导".to_string());
+                    }
+                }
+                if !events.is_empty() {
+                    println!("      事件: {}", events.join("; "));
+                }
+            }
+            let _ = g.apply(mv);
+            ply += 1;
+        }
+        tot.plies += ply;
+        if g.status == Status::Playing {
+            println!("  stopped at ply {} (playing)", ply);
+        } else if let Status::Finished { winner } = g.status {
+            tot.winners[winner as usize] += 1;
+            println!("  finished: winner team {}", winner);
+        } else {
+            tot.draws += 1;
+            println!("  finished: draw");
+        }
+    }
+    println!(
+        "=== audit summary: {} decisions over {} plies; sig(regret>={:.0})={}; severe>=200={} huge>=1000={} terminal_swing={}; avg_regret(cap500)={:.1}; no_report={}; winners T0/T1={}/{} draws={} ===",
+        tot.decisions,
+        tot.plies,
+        cfg.regret_threshold,
+        tot.significant,
+        tot.severe_200,
+        tot.huge_1000,
+        tot.terminal_swing,
+        tot.regret_sum / tot.decisions.max(1) as f64,
+        tot.no_report,
+        tot.winners[0],
+        tot.winners[1],
+        tot.draws
+    );
+    let names = [
+        "公开战术失误",
+        "隐藏信息偏差",
+        "自身决策聚合",
+        "结构/力量退化",
+        "少打多/弱队友",
+    ];
+    for i in 0..5 {
+        println!(
+            "  {:<12} count={:<5} avg_regret(cap500)={:.1}",
+            names[i],
+            tot.causes[i],
+            tot.cause_regret[i] / tot.causes[i].max(1) as f64
+        );
+    }
+    println!(
+        "  sig context: one_vs_two={} weak_ally={} fewer_pieces_higher_top={}",
+        tot.one_vs_two, tot.weak_ally, tot.fewer_pieces_higher_top
+    );
+    println!(
+        "  sig hidden detail: hidden_target={} hidden_target_lost={} best_hidden_target={} hidden_capture_after={} hidden_flag_after={} sample_outlier={}",
+        tot.sig_hidden_target,
+        tot.sig_hidden_target_lost,
+        tot.sig_best_hidden_target,
+        tot.sig_hidden_capture_after,
+        tot.sig_hidden_flag_after,
+        tot.sig_sample_outlier
+    );
+    println!(
+        "  sig target samples (0 / partial / all enemy): true_enemy={:?} true_not_enemy={:?} enemy_and_sampled_win_only={}",
+        tot.sig_target_enemy, tot.sig_target_empty, tot.sig_target_enemy_sampled_win_only
+    );
+    println!(
+        "  public={} hidden={} own={} position_force={} outnumbered={}",
+        tot.public_tactic,
+        tot.hidden_info,
+        tot.own_decision,
+        tot.position_or_force,
+        tot.outnumbered
+    );
+    println!(
+        "  events: missed_known_flag={} missed_hidden_flag={} known_suicide={} last_line_miss={} public_threat_turns={}",
+        tot.missed_known_flag,
+        tot.missed_hidden_flag,
+        tot.known_suicide,
+        tot.last_line_miss,
+        tot.public_threat_turns
+    );
+    println!(
+        "  resources: loss_last_engineer={} loss_last_bomb={} loss_guard_mine={}",
+        tot.loss_last_engineer, tot.loss_last_bomb, tot.loss_guard_mine
+    );
+    println!(
+        "  by seat: decisions={:?} causes={:?}",
+        tot.weight_by_seat, tot.weight_causes
+    );
 }
 
 fn play(args: &[String]) {

@@ -1,4 +1,5 @@
 pub mod arena;
+pub mod audit;
 pub mod belief;
 pub mod learn;
 pub mod bot;
@@ -12,9 +13,14 @@ pub mod setup_prior;
 pub mod train;
 
 pub use arena::{match_bots, play_game, GameResult, MatchStats};
+pub use audit::{
+    audit_move, edge, flag_captures, own_view, side_profile, team_defenses, team_flag_threats,
+    team_turn_before, true_move_scores, AuditCfg, Cause, ForceEdge, MoveAudit, OwnView,
+    SeatProfile, SideProfile,
+};
 pub use bot::{
-    layout_score, set_default_threads, Bot, Decide, GreedyBot, PimcBot, RandomBot,
-    DEFAULT_BELIEF_GUARD,
+    layout_score, set_default_threads, Bot, Decide, DecisionReport, GreedyBot, MoveEval,
+    PimcBot, RandomBot, TargetPreview, DEFAULT_BELIEF_GUARD,
 };
 pub use eval::{eval, quick_value, terms, Terms, Weights};
 pub use explain::{explain, Explain};
