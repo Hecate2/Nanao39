@@ -74,6 +74,16 @@ fn with_nets(mut b: PimcBot) -> PimcBot {
     b
 }
 
+fn model_guard_bot(seed: u64, guard: f32) -> Box<dyn Bot> {
+    let mut b = PimcBot::new(seed, Weights::default(), 2, 4);
+    if let Some(m) = belief_model() {
+        b.model = Some(m);
+        b.belief_lr = 1.0;
+    }
+    b.belief_guard = guard;
+    Box::new(b)
+}
+
 fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
     let w = Weights::default();
     match kind {
@@ -84,13 +94,16 @@ fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
         "pimc3" => Box::new(PimcBot::new(seed, w, 3, 2)),
         // Canonical default: depth 3 with 8 samples on the two-player map and
         // depth 3 with 4 on the four-player one, forward flag-defending layout
-        // on both maps, and the trained belief model if present. `pimc3s8` is
-        // the same without the map override/model; `pimc2` is the old depth-2
-        // reference every ablation in docs/AI.md is measured against.
+        // on both maps, the trained belief model if present, and the strong
+        // structural guard prior (`DEFAULT_BELIEF_GUARD`). `pimc3s8` is the
+        // same without the map override/model/guard; `pimc2` is the old
+        // depth-2 reference every historical ablation in docs/AI.md is
+        // measured against (`PimcBot::new` keeps guard 1.0 for that reason).
         "pimc" => {
             let mut b = PimcBot::new(seed, w, 3, 8);
             b.depth_four = 3;
             b.samples_four = 4;
+            b.belief_guard = DEFAULT_BELIEF_GUARD;
             if let Some(m) = belief_model() {
                 b.model = Some(m);
                 b.belief_lr = 1.0;
@@ -266,6 +279,25 @@ fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
             }
             Box::new(b)
         }
+        "pimc2g1" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.belief_guard = 1.0;
+            Box::new(b)
+        }
+        // Previous defaults: edge layout had not been introduced yet (legacy
+        // layout, uniform guard, no model); useful as a headline baseline.
+        "pimc2old" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.layout_variant = 0;
+            b.belief_guard = 1.0;
+            Box::new(b)
+        }
+        k if k.strip_prefix("pimc2bg").map(|x| {
+            !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit())
+        }).unwrap_or(false) => {
+            let g: f32 = k[7..].parse().unwrap_or(128.0);
+            model_guard_bot(seed, g)
+        }
         "pimc2b05" => model_bot(seed, 0.5, 0.0, 2, 4),
         "pimc2b2" => model_bot(seed, 2.0, 0.0, 2, 4),
         "pimc2bc" => model_bot(seed, 0.8, 0.35, 2, 4), // confidence-gated
@@ -351,6 +383,14 @@ fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
         "pimc2g8" => {
             let mut b = PimcBot::new(seed, w, 2, 4);
             b.belief_guard = 8.0;
+            Box::new(b)
+        }
+        k if k.strip_prefix("pimc2g").map(|x| {
+            !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit())
+        }).unwrap_or(false) => {
+            let g: f32 = k[6..].parse().unwrap_or(1.0);
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.belief_guard = g;
             Box::new(b)
         }
         // Optimistic aggregation over 16 samples: average only the best k.

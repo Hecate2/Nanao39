@@ -12,7 +12,10 @@ pub mod setup_prior;
 pub mod train;
 
 pub use arena::{match_bots, play_game, GameResult, MatchStats};
-pub use bot::{layout_score, set_default_threads, Bot, Decide, GreedyBot, PimcBot, RandomBot};
+pub use bot::{
+    layout_score, set_default_threads, Bot, Decide, GreedyBot, PimcBot, RandomBot,
+    DEFAULT_BELIEF_GUARD,
+};
 pub use eval::{eval, quick_value, terms, Terms, Weights};
 pub use explain::{explain, Explain};
 pub use belief::{features, BeliefModel, Sample, NFEAT};

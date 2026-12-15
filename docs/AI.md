@@ -1083,3 +1083,63 @@ cargo build --release && cargo test --release   # 69 项测试
 
 其余仍在路线图上的项目（真正的 league/PSRO、CFR-MIX、IS-MCTS 默认化、序列模型）
 本轮未设为默认：IS-MCTS 已有同预算中性结论，联盟/序列训练仍需更大算力与表示。
+
+## 本轮（2026-12）：强结构先验 `belief_guard = 128` 设为规范默认
+
+### 1. 机制与默认/基线边界
+
+确定化采样此前不知道暗子的布阵结构。`belief_guard` 给“敌方军旗相邻道路上的
+暗地雷/炸弹”一个乘性权重（`determinize_with_cache` 的 guard 先验），其余位置
+权重 1.0；它不改变评估、搜索策略或信念模型权重，只改变采样分布。早期在旧
+布阵/旧模型上 guard=4 曾只有 0.40；这轮在**边路高子布阵 + 48 维 MLP 模型**
+上重扫，先验越强越赚，因此把规范默认设为 **128**（三雷封路的结构先验）。
+
+为了不破坏历史对照的可复现性：
+
+- `PimcBot::new` 的 `belief_guard` 默认保持 **1.0**；`pimc2`、`pimc2b`、
+  `pimc2hm`、`pimc2v<N>`、`pimc2g1`/`pimc2old` 等基线全部保持旧行为。
+- CLI 规范默认 `pimc` 与服务端 `hard`/`master`/默认档案显式设置
+  `DEFAULT_BELIEF_GUARD = 128.0`（`junqi-ai` 导出常量，服务端 `with_belief`
+  同时加载模型并设置它）。
+- 消融别名：`pimc2g<N>` 只设 guard=N（无模型），`pimc2bg<N>` 加载模型并设
+  guard=N；`pimc2b` 仍是“仅模型、guard=1”。
+
+### 2. 实测结果（成对局，暗棋，除非注明）
+
+| 对照 | 局数 | 结果 |
+| --- | --- | --- |
+| `pimc2b` vs `pimc2`（历史基线复现；种子 4242） | 400 | 0.74（283-25-92，与旧记录一致） |
+| `pimc2bg128` vs `pimc2`（种子 4242） | 300 | **0.83** |
+| `pimc2bg1000000` vs `pimc2`（种子 4242） | 300 | 0.86 |
+| `pimc2bg1000000` vs `pimc2hm`（种子 4242） | 300 | 0.89 |
+| `pimc2bg1000000` vs 贪心（种子 4242） | 200 | 0.98 |
+| `pimc2bg1000000` vs `pimc2b`（种子 777） | 400 | 0.67 |
+| `pimc2bg128` vs `pimc2b`（种子 777） | 400 | **0.63**（237-34-129） |
+| `pimc2bg128` vs `pimc2g128`（种子 777） | 400 | **0.69**（263-30-107） |
+| `pimc2bg1000000` vs `pimc2bg128`（种子 1234） | 500 | 0.48（和棋更多，更高 guard 未证明更强） |
+| `pimc2bg32` vs `pimc2bg128`（种子 777） | 400 | 128 方 0.51 |
+| 四国组队 `pimc2bg128` vs `pimc2b`（d2s4，种子 101） | 80 | **51-17-12 = 0.71** |
+| 完整默认 `pimc` vs `pimc2hm`（种子 999） | 100 | **95-0-5 = 0.95** |
+| 完整默认 `pimc` vs `pimc2bg128`（d3s8 vs d2s4+同模型/同先验；种子 777） | 100 | **0.63**（59-9-32） |
+| 四国组队 `pimc` vs `pimc2hm`（种子 10） | 56 | **52-2-2 = 0.946** |
+
+解读：guard 128 与 48 维模型互补——在 guard 128 之上模型仍把 d2s4 从 0.50
+提到 **0.69**（`pimc2bg128` vs `pimc2g128`）；在模型之上 guard 128 把得分从
+0.50 提到 **0.63**（`pimc2bg128` vs `pimc2b`）。团队局同样有效（0.71），
+规范默认再加深度/采样提升到对旧基线两国的 0.95、四国的 0.946。延迟基本
+不变：两国固定局面 `speed` 约 19.5 ms/步，四国组队实际对局平均约
+23.5 ms/步（全核心）。
+
+### 3. 复现命令
+
+```bash
+cargo build --release && cargo test --release   # 71 项测试通过（50 核心 + 21 AI）
+./target/release/junqi-cli match --a pimc2b --b pimc2 --games 400 --seed 4242
+./target/release/junqi-cli match --a pimc2bg128 --b pimc2g128 --games 400 --seed 777
+./target/release/junqi-cli match --a pimc --b pimc2hm --games 100 --seed 999
+./target/release/junqi-cli team --a pimc2bg128 --b pimc2b --games 80 --seed 101 --vis dark
+./target/release/junqi-cli team --a pimc --b pimc2hm --games 56 --seed 10 --vis dark
+```
+
+更大的模型/序列网络、真正 PSRO/联赛训练与 CFR-MIX 仍是待验证方向；本轮
+没有新增相关默认，保留 `belief_ally` 默认关闭的负结果（见上一节）。

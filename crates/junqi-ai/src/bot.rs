@@ -10,6 +10,13 @@ use crate::net::{MovePrior, ValueNet, VALUE_SCALE};
 use crate::search::{public_pools, search_t, Pools};
 use crate::setup_prior::SetupPrior;
 
+/// Strong structural guard prior used by the canonical default bots (CLI
+/// `pimc`, server `hard`/`master`/default profiles). It encodes the fact that
+/// the three mines screen the flag. `PimcBot::new` keeps 1.0 so the named
+/// historical baselines and ablations stay reproducible; set this explicitly
+/// (or via `pimc2g<N>` / `pimc2bg<N>`) to opt in.
+pub const DEFAULT_BELIEF_GUARD: f32 = 128.0;
+
 /// Small penalty for undoing the seat's own previous move. Without it the
 /// bots happily shuffle one piece and games end in draws.
 pub fn shuffle_penalty(g: &Game, seat: u8, mv: Mv) -> f32 {
@@ -199,10 +206,14 @@ pub struct PimcBot {
     pub belief_conf: f32,
     /// Structural belief weight: how much more likely a hidden mine or bomb is
     /// on a road into the flag than elsewhere in the back area. 1.0 = uniform
-    /// placement (the old behaviour). This is the strongest *joint* layout
-    /// prior we can state without knowing the opponent, and it fixes a real
-    /// bias: uniform sampling makes the search plan against an opponent that
-    /// does not screen its flag.
+    /// placement (the historical default, kept by `PimcBot::new` so baselines
+    /// like `pimc2`/`pimc2b` reproduce their documented results). The
+    /// canonical default bots set `DEFAULT_BELIEF_GUARD` (128), a strong prior
+    /// that the three mines screen the flag (standard layout and both
+    /// generators): with the belief model, 0.63 vs the same model at guard 1
+    /// (`pimc2bg128` vs `pimc2b`, 400 paired games) and 0.83 vs no model and
+    /// guard 1 (`pimc2`, 300 games). Guard 1e6 scored 0.67 / 0.86 but drew
+    /// more and did not beat 128 (0.48 over 500 games).
     pub belief_guard: f32,
     /// Optional prior over where each hidden piece type tends to start,
     /// learned by sampling the opponent's layout generator.

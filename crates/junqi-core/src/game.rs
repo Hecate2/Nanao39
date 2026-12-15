@@ -1579,7 +1579,7 @@ mod tests {
         for (n, c) in setup::random_layout(&b, 2, &mut rng) {
             g.force_place(2, n, c);
         }
-        let mut avg = |guard: f32, rng: &mut Rng| -> f32 {
+        let avg = |guard: f32, rng: &mut Rng| -> f32 {
             let mut total = 0.0;
             for _ in 0..200 {
                 let d = g.determinize_guarded(0, rng, true, false, true, None, guard);

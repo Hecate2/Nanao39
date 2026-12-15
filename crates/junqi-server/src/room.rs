@@ -3,12 +3,13 @@
 use std::sync::Arc;
 
 use junqi_ai::belief::BeliefModel;
-use junqi_ai::{Bot, GreedyBot, PimcBot, Weights};
+use junqi_ai::{Bot, GreedyBot, PimcBot, Weights, DEFAULT_BELIEF_GUARD};
 use junqi_core::*;
 
 /// Load the trained hidden-piece belief model if it is next to the server.
 /// Without the file the bot falls back to the plain search.
 fn with_belief(mut b: PimcBot) -> PimcBot {
+    b.belief_guard = DEFAULT_BELIEF_GUARD;
     if let Ok(text) = std::fs::read_to_string("models/belief-default.txt") {
         if let Some(m) = BeliefModel::load(&text) {
             b.model = Some(Arc::new(m));
