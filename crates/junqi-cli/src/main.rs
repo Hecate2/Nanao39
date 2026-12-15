@@ -24,6 +24,7 @@ fn main() {
         "match" => commands::matches::match_pair(&args),
         "team" => commands::matches::team_match(&args),
         "learn" => commands::learn::learn(&args),
+        "human" => commands::human::human(&args),
         "train" => commands::train::train_nets(&args),
         "why" => commands::why::why(&args),
         "deception" => commands::deception::deception(&args),
@@ -41,6 +42,7 @@ fn main() {
             println!("  why    [--games N] [--bot BOT] [--map two|four]   (describe what the engine does)");
             println!("  deception [--games N] [--map two|four]   (measure how predictable each bot's layout is)");
             println!("  review [--games N] [--seed S] [--bot-a B] [--bot-b B]  (four-player game log)");
+            println!("  human  [--dir DIR]   (parse and replay local human records)");
             println!("  audit  [--games N] [--seed S] [--bot-a B] [--bot-b B]  (attribute suspicious decisions)");
             println!("  play   [--map two|four] [--vis dark|all] [--seat 0|2] [--bot pimc]");
             println!("  adapter   JSON line protocol on stdin/stdout (see docs/ADAPTER.md)");

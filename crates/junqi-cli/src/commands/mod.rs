@@ -1,6 +1,7 @@
 pub mod audit;
 pub mod bench;
 pub mod deception;
+pub mod human;
 pub mod learn;
 pub mod matches;
 pub mod play;

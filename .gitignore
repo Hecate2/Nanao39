@@ -5,3 +5,4 @@ belief.txt
 belief2.txt
 policy.txt
 value.txt
+docs/*.local.md
