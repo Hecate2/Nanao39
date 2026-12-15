@@ -1,0 +1,525 @@
+use std::sync::Arc;
+
+use junqi_ai::*;
+
+pub(crate) fn load_model(path: &str) -> Option<Arc<BeliefModel>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    BeliefModel::load(&text).map(Arc::new)
+}
+
+pub(crate) fn belief_model() -> Option<Arc<BeliefModel>> {
+    // JUNQI_BELIEF lets a user or an experiment point at another model file
+    // without overwriting the default.
+    let path = std::env::var("JUNQI_BELIEF").unwrap_or_else(|_| "models/belief-default.txt".into());
+    load_model(&path)
+}
+
+/// Four-player model, learned from four-player team self-play. A user override
+/// of `JUNQI_BELIEF` applies to both maps; otherwise a separate file can be
+/// supplied with `JUNQI_BELIEF_FOUR` or the default `models/belief-four.txt`.
+pub(crate) fn belief_model_four() -> Option<Arc<BeliefModel>> {
+    if let Ok(path) = std::env::var("JUNQI_BELIEF_FOUR") {
+        return load_model(&path);
+    }
+    if std::env::var_os("JUNQI_BELIEF").is_some() {
+        return None;
+    }
+    load_model("models/belief-four.txt")
+}
+
+/// Attach the map-specific belief models if present (four-player falls back
+/// to the two-player model inside `PimcBot` when its file is absent).
+pub(crate) fn set_models(b: &mut PimcBot, lr: f32) {
+    b.model = belief_model();
+    b.model_four = belief_model_four();
+    b.belief_lr = lr;
+}
+
+pub(crate) fn model_bot(seed: u64, strength: f32, conf: f32, depth: u32, samples: u32) -> Box<dyn Bot> {
+    let w = Weights::default();
+    let mut b = PimcBot::new(seed, w, depth, samples);
+    set_models(&mut b, strength);
+    b.belief_conf = conf;
+    Box::new(b)
+}
+
+/// A bot that also loads the belief model, used as the opponent's reader for
+/// concealment: it both uses the model as a prior and penalizes revealing its
+/// own moved pieces to that same model.
+pub(crate) fn conceal_bot(seed: u64, strength: f32, depth: u32, samples: u32) -> Box<dyn Bot> {
+    let mut b = PimcBot::new(seed, Weights::default(), depth, samples);
+    set_models(&mut b, 0.0); // don't use the model as a sampling prior
+    b.conceal = strength;
+    Box::new(b)
+}
+
+/// Attach the learned move prior / value net if the model files exist. The
+/// files are produced by `junqi-cli train`; without them the ablation bots
+/// behave exactly like the plain engine.
+pub(crate) fn with_nets(mut b: PimcBot) -> PimcBot {
+    if let Ok(text) = std::fs::read_to_string("models/policy-default.txt") {
+        if let Some(p) = MovePrior::load(&text) {
+            b.prior = Some(Arc::new(p));
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string("models/value-default.txt") {
+        if let Some(v) = ValueNet::load(&text) {
+            b.value = Some(Arc::new(v));
+        }
+    }
+    b
+}
+
+pub(crate) fn model_guard_bot(seed: u64, guard: f32) -> Box<dyn Bot> {
+    let mut b = PimcBot::new(seed, Weights::default(), 2, 4);
+    set_models(&mut b, 1.0);
+    b.belief_guard = guard;
+    Box::new(b)
+}
+
+pub(crate) fn canonical_team_bot(seed: u64, w: Weights) -> Box<dyn Bot> {
+    let mut b = PimcBot::new(seed, w, 3, 8);
+    b.depth_four = 3;
+    b.samples_four = 4;
+    b.belief_guard = DEFAULT_BELIEF_GUARD;
+    set_models(&mut b, 1.0);
+    Box::new(b)
+}
+
+pub(crate) fn model_guard_double_eng_bot(seed: u64, guard: f32, double_eng: f32) -> Box<dyn Bot> {
+    let mut b = PimcBot::new(seed, Weights::default(), 2, 4);
+    set_models(&mut b, 1.0);
+    b.belief_guard = guard;
+    b.w.double_eng = double_eng;
+    Box::new(b)
+}
+
+pub(crate) fn model_guard_ally_turns_bot(seed: u64, guard: f32) -> Box<dyn Bot> {
+    let mut b = PimcBot::new(seed, Weights::default(), 2, 4);
+    set_models(&mut b, 1.0);
+    b.belief_guard = guard;
+    b.ally_turns = true;
+    Box::new(b)
+}
+
+pub(crate) fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
+    let w = Weights::default();
+    match kind {
+        "random" => Box::new(RandomBot::new(seed)),
+        "greedy" => Box::new(GreedyBot::new(seed, w)),
+        "pimc1" => Box::new(PimcBot::new(seed, w, 1, 4)),
+        "pimc2" => Box::new(PimcBot::new(seed, w, 2, 4)),
+        "pimc3" => Box::new(PimcBot::new(seed, w, 3, 2)),
+        // Canonical default: depth 3 with 8 samples on the two-player map and
+        // depth 3 with 4 on the four-player one, forward flag-defending layout
+        // on both maps, the trained belief model if present, and the strong
+        // structural guard prior (`DEFAULT_BELIEF_GUARD`). `pimc3s8` is the
+        // same without the map override/model/guard; `pimc2` is the old
+        // depth-2 reference every historical ablation in docs/AI.md is
+        // measured against (`PimcBot::new` keeps guard 1.0 for that reason).
+        "pimc" => {
+            let mut b = PimcBot::new(seed, w, 3, 8);
+            b.depth_four = 3;
+            b.samples_four = 4;
+            b.belief_guard = DEFAULT_BELIEF_GUARD;
+            set_models(&mut b, 1.0);
+            Box::new(b)
+        }
+        // Sampling-ablation variant: canonical settings, but each sample's
+        // score is clamped to ±cap before averaging (default off).
+        k if k.starts_with("pimc4c") => {
+            let cap: u32 = k[6..].parse().unwrap_or(0);
+            assert!(cap > 0, "pimc4c needs a positive cap: {}", k);
+            let mut b = PimcBot::new(seed, w, 3, 8);
+            b.depth_four = 3;
+            b.samples_four = 4;
+            b.belief_guard = DEFAULT_BELIEF_GUARD;
+            b.decide = Decide::ClippedMean(cap);
+            set_models(&mut b, 1.0);
+            Box::new(b)
+        }
+        // Information-set search (one decision per belief set, see isset.rs).
+        // `iss2` is the control: it should reproduce the plain depth-2 PIMC.
+        "iss2" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.iss_k = 6;
+            Box::new(b)
+        }
+        "iss3" => {
+            let mut b = PimcBot::new(seed, w, 3, 4);
+            b.iss_k = 6;
+            Box::new(b)
+        }
+        "iss4" => {
+            let mut b = PimcBot::new(seed, w, 4, 3);
+            b.iss_k = 3;
+            Box::new(b)
+        }
+        // Robustness check for the inner branching cap: the opponent node is
+        // truncated to its most damaging moves, so a wide cap tests whether
+        // that truncation is what limits `iss3`.
+        "iss3k12" => {
+            let mut b = PimcBot::new(seed, w, 3, 4);
+            b.iss_k = 12;
+            Box::new(b)
+        }
+        "iss2s8" => {
+            let mut b = PimcBot::new(seed, w, 2, 8);
+            b.iss_k = 6;
+            Box::new(b)
+        }
+        // Ablations, for measuring what each part is worth.
+        "pimc2e" => {
+            let mut w2 = w;
+            w2.eng = 25.0;
+            Box::new(PimcBot::new(seed, w2, 2, 4))
+        }
+        "pimc2bb" => {
+            let mut w2 = w;
+            w2.bomb_big = 15.0;
+            Box::new(PimcBot::new(seed, w2, 2, 4))
+        }
+        "pimc2cs" => {
+            let mut w2 = w;
+            w2.cic_safe = 40.0;
+            Box::new(PimcBot::new(seed, w2, 2, 4))
+        }
+        "pimc2ml" => {
+            let mut w2 = w;
+            w2.mine_lock = 30.0;
+            Box::new(PimcBot::new(seed, w2, 2, 4))
+        }
+        "pimc2dyn" => {
+            let mut w2 = w;
+            w2.eng = 15.0;
+            w2.bomb_big = 10.0;
+            w2.cic_safe = 25.0;
+            w2.mine_lock = 20.0;
+            Box::new(PimcBot::new(seed, w2, 2, 4))
+        }
+        "pimc2dp" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.deaths = true;
+            Box::new(b)
+        }
+        "pimc2nd" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.deaths = false;
+            Box::new(b)
+        }
+        "pimc2vote" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.decide = Decide::Vote;
+            Box::new(b)
+        }
+        "pimc2rank" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.decide = Decide::Rank;
+            Box::new(b)
+        }
+        "pimc2votedp" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.decide = Decide::Vote;
+            b.deaths = true;
+            Box::new(b)
+        }
+        "pimc3dp" => {
+            let mut b = PimcBot::new(seed, w, 3, 2);
+            b.deaths = true;
+            Box::new(b)
+        }
+        "pimc1dp" => {
+            let mut b = PimcBot::new(seed, w, 1, 4);
+            b.deaths = true;
+            Box::new(b)
+        }
+        "pimc2s8dp" => {
+            let mut b = PimcBot::new(seed, w, 2, 8);
+            b.deaths = true;
+            Box::new(b)
+        }
+        "pimc2l1" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.layout_tries = 1;
+            Box::new(b)
+        }
+        "pimc2l20" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.layout_tries = 20;
+            Box::new(b)
+        }
+        // Layout softmax temperature: unpredictable openings (deception).
+        "pimc2lt10" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.layout_temp = 10.0;
+            Box::new(b)
+        }
+        "pimc2lt30" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.layout_temp = 30.0;
+            Box::new(b)
+        }
+        "pimc2mx10" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.policy_temp = 10.0;
+            Box::new(b)
+        }
+        "pimc2mx40" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.policy_temp = 40.0;
+            Box::new(b)
+        }
+        "pimc2mx120" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.policy_temp = 120.0;
+            Box::new(b)
+        }
+        "pimc2c20" => conceal_bot(seed, 20.0, 2, 4),
+        "pimc2c60" => conceal_bot(seed, 60.0, 2, 4),
+        "pimc2c150" => conceal_bot(seed, 150.0, 2, 4),
+        "pimc2sp05" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.setup_strength = 0.5;
+            Box::new(b)
+        }
+        "pimc2sp10" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.setup_strength = 1.0;
+            Box::new(b)
+        }
+        "pimc2sp20" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.setup_strength = 2.0;
+            Box::new(b)
+        }
+        "pimc2lt80" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.layout_temp = 80.0;
+            Box::new(b)
+        }
+        "pimc2b" => model_bot(seed, 1.0, 0.0, 2, 4),
+        "pimc2ba" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            set_models(&mut b, 1.0);
+            b.belief_ally = true;
+            Box::new(b)
+        }
+        "pimc2g1" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.belief_guard = 1.0;
+            Box::new(b)
+        }
+        // Previous defaults: edge layout had not been introduced yet (legacy
+        // layout, uniform guard, no model); useful as a headline baseline.
+        "pimc2old" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.layout_variant = 0;
+            b.belief_guard = 1.0;
+            Box::new(b)
+        }
+        k if k.strip_prefix("pimc2bg").map(|x| {
+            !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit())
+        }).unwrap_or(false) => {
+            let g: f32 = k[7..].parse().unwrap_or(128.0);
+            model_guard_bot(seed, g)
+        }
+        k if k.strip_prefix("pimc2bg128d").map(|x| {
+            !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit())
+        }).unwrap_or(false) => {
+            let f: f32 = k[11..].parse().unwrap_or(0.0);
+            model_guard_double_eng_bot(seed, 128.0, f)
+        }
+        "pimc2bg128at" => model_guard_ally_turns_bot(seed, 128.0),
+        "pimc2b05" => model_bot(seed, 0.5, 0.0, 2, 4),
+        "pimc2b2" => model_bot(seed, 2.0, 0.0, 2, 4),
+        "pimc2bc" => model_bot(seed, 0.8, 0.35, 2, 4), // confidence-gated
+        "pimc2bc2" => model_bot(seed, 1.2, 0.30, 2, 4),
+        "pimc2nt" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.turns = false;
+            Box::new(b)
+        }
+        k if k.strip_prefix("pimc3td").map(|x| {
+            !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit())
+        }).unwrap_or(false) => {
+            let mut w = Weights::default();
+            w.double_eng = k[7..].parse().unwrap_or(0.0);
+            canonical_team_bot(seed, w)
+        }
+        "pimc3h" => {
+            let mut b = PimcBot::new(seed, w, 3, 2);
+            b.fixed_layout = true;
+            Box::new(b)
+        }
+        "pimc2def" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.defensive_layout = true;
+            Box::new(b)
+        }
+        k if k.starts_with("pimc2v") => {
+            let v: u8 = k[6..].parse().unwrap_or(0);
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.layout_variant = v;
+            Box::new(b)
+        }
+        // Old layout baseline: heuristic layout on every map. `pimc2` now
+        // uses the flag-defending layout on both maps (`pimc2hm` reproduces
+        // the old heuristic-layout behaviour for ablations).
+        "pimc2hm" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.auto_defensive = false;
+            Box::new(b)
+        }
+        "pimc2mix" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.defensive_mix = 0.5;
+            Box::new(b)
+        }
+        "pimc2mix75" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.defensive_mix = 0.75;
+            Box::new(b)
+        }
+        // Flag-race evaluation: material that can reach a flag in <=3 moves.
+        "pimc2r" => {
+            let mut w = Weights::default();
+            w.race = 0.01;
+            Box::new(PimcBot::new(seed, w, 2, 4))
+        }
+        "pimc2r3" => {
+            let mut w = Weights::default();
+            w.race = 0.03;
+            Box::new(PimcBot::new(seed, w, 2, 4))
+        }
+        // Endgame depth extension: (max hidden enemies, depth).
+        "pimc2e3" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.endgame = Some((6, 3));
+            Box::new(b)
+        }
+        "pimc2e4" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.endgame = Some((6, 4));
+            Box::new(b)
+        }
+        // Chance-node resolution of hidden fights (measured 0.26: weaker).
+        "pimc2ch" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.chance = true;
+            Box::new(b)
+        }
+        // Structural belief: mines/bombs screen the flag (see docs/AI.md).
+        "pimc2g" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.belief_guard = 4.0;
+            Box::new(b)
+        }
+        "pimc2s16g" => {
+            let mut b = PimcBot::new(seed, w, 2, 16);
+            b.belief_guard = 4.0;
+            Box::new(b)
+        }
+        "pimc2g8" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.belief_guard = 8.0;
+            Box::new(b)
+        }
+        k if k.strip_prefix("pimc2g").map(|x| {
+            !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit())
+        }).unwrap_or(false) => {
+            let g: f32 = k[6..].parse().unwrap_or(1.0);
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.belief_guard = g;
+            Box::new(b)
+        }
+        // Optimistic aggregation over 16 samples: average only the best k.
+        "pimc2op4" => {
+            let mut b = PimcBot::new(seed, w, 2, 16);
+            b.decide = Decide::Optimistic(4);
+            Box::new(b)
+        }
+        "pimc2op8" => {
+            let mut b = PimcBot::new(seed, w, 2, 16);
+            b.decide = Decide::Optimistic(8);
+            Box::new(b)
+        }
+        // Generic sweep name: pimc<depth>s<samples>[w<root width>], e.g.
+        // pimc3s4 / pimc2s16 / pimc4s8w12. Keeps parameter sweeps out of this
+        // list.
+        _ => {
+            if let Some(rest) = kind.strip_prefix("pimc") {
+                if let Some((d, rest)) = rest.split_once('s') {
+                    // `pimc<depth>s<samples>` plus optional tags in any order:
+                    // `m` = late-move reductions, `w<k>` = root width,
+                    // `e<k>` = search one ply deeper once at most k enemy
+                    // pieces are still unrevealed.
+                    let bytes = rest.as_bytes();
+                    let mut i = 0;
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    let samples: u32 = rest[..i].parse().unwrap_or(0);
+                    let mut width = 0usize;
+                    let mut endgame = 0usize;
+                    let mut lmr = false;
+                    while i < bytes.len() {
+                        let tag = bytes[i];
+                        i += 1;
+                        let start = i;
+                        while i < bytes.len() && bytes[i].is_ascii_digit() {
+                            i += 1;
+                        }
+                        let v: usize = rest[start..i].parse().unwrap_or(0);
+                        match tag {
+                            b'w' => width = v,
+                            b'e' => endgame = v,
+                            b'm' => lmr = true,
+                            _ => {}
+                        }
+                    }
+                    if let (Ok(depth), true) = (d.parse::<u32>(), samples > 0) {
+                        let depth = depth.max(1);
+                        let mut b = PimcBot::new(seed, w, depth, samples);
+                        b.root_width = width;
+                        b.lmr = lmr;
+                        if endgame > 0 {
+                            b.endgame = Some((endgame, depth + 1));
+                        }
+                        return Box::new(b);
+                    }
+                }
+            }
+            // Learned nets. `pimc2p<W>` = move prior with weight W (eval units),
+            // `pimc2v<P>` = value net with weight P/100, `pimc2pv` = both at the
+            // default weights, `pimc2pk<K>` = prior used only to prune the root
+            // to K candidates.
+            if let Some(rest) = kind.strip_prefix("pimc2") {
+                if rest == "pv" {
+                    let mut b = with_nets(PimcBot::new(seed, w, 2, 4));
+                    b.prior_w = 150.0;
+                    b.value_w = 1.0;
+                    return Box::new(b);
+                }
+                if let Some(k) = rest.strip_prefix("pk") {
+                    if let Ok(k) = k.parse::<usize>() {
+                        let mut b = with_nets(PimcBot::new(seed, w, 2, 4));
+                        b.prior_topk = k.max(1);
+                        return Box::new(b);
+                    }
+                }
+                if let Some(x) = rest.strip_prefix('p') {
+                    let mut b = with_nets(PimcBot::new(seed, w, 2, 4));
+                    b.prior_w = x.parse().unwrap_or(150.0);
+                    return Box::new(b);
+                }
+                if let Some(x) = rest.strip_prefix('v') {
+                    let mut b = with_nets(PimcBot::new(seed, w, 2, 4));
+                    b.value_w = x.parse::<f32>().unwrap_or(100.0) / 100.0;
+                    return Box::new(b);
+                }
+            }
+            panic!("unknown bot {}", kind)
+        }
+    }
+}
+

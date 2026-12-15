@@ -1414,7 +1414,7 @@ cargo build --release && cargo test --release   # 75 项测试（52 核心 + 23 
 ### 6. 复现命令
 
 ```bash
-cargo build --release && cargo test --release   # 83 项测试（52 核心 + 31 AI）
+cargo build --release && cargo test --release   # 85 项测试（52 核心 + 31 AI + 2 CLI）
 ./target/release/junqi-cli review --games 1 --seed 101
 ./target/release/junqi-cli audit --games 6 --seed 101
 ./target/release/junqi-cli audit --games 1 --seed 573 --only-ply 73 --moves 6
