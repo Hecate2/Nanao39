@@ -227,6 +227,10 @@ pub struct Game {
     pub seats: [bool; 4],
     pub teams: [u8; 4],
     pub alive: [bool; 4],
+    /// Nodes currently occupied by each seat's pieces. Kept in sync with
+    /// `owner`/`code` so move generation and `has_move` iterate only the
+    /// mover's pieces instead of scanning the whole board at every node.
+    pub pieces: [Bits; 4],
     pub turn: u8,
     pub ply: u32,
     pub quiet: u32,
@@ -275,6 +279,7 @@ impl Game {
             seats,
             teams,
             alive,
+            pieces: [Bits::EMPTY; 4],
             turn: 0,
             ply: 0,
             quiet: 0,
@@ -295,15 +300,32 @@ impl Game {
 
     /// Put a piece on the board without checks (setups and tests).
     pub fn force_place(&mut self, p: u8, node: u32, code: u8) {
-        self.code[node as usize] = code;
-        self.owner[node as usize] = p;
-        self.known[node as usize] = EMPTY;
+        let i = node as usize;
+        let old = self.owner[i];
+        if old < 4 && old != p {
+            self.pieces[old as usize].clear(i);
+        }
+        if p < 4 {
+            if code == EMPTY {
+                self.pieces[p as usize].clear(i);
+            } else {
+                self.pieces[p as usize].set(i);
+            }
+        }
+        self.code[i] = code;
+        self.owner[i] = p;
+        self.known[i] = EMPTY;
     }
 
     pub fn clear_square(&mut self, node: u32) {
-        self.code[node as usize] = EMPTY;
-        self.owner[node as usize] = NOBODY;
-        self.known[node as usize] = EMPTY;
+        let i = node as usize;
+        let o = self.owner[i];
+        if o < 4 {
+            self.pieces[o as usize].clear(i);
+        }
+        self.code[i] = EMPTY;
+        self.owner[i] = NOBODY;
+        self.known[i] = EMPTY;
     }
 
     /// What one viewer can see at a node (0 = hidden).
@@ -332,6 +354,7 @@ impl Game {
             seats: self.seats,
             teams: self.teams,
             alive: self.alive,
+            pieces: self.pieces,
             turn: self.turn,
             ply: self.ply,
             quiet: self.quiet,
@@ -377,10 +400,8 @@ impl Game {
 
     fn gen_inner(&self, out: &mut MoveList, captures_only: bool) {
         let p = self.turn;
-        for i in 0..self.b.n {
-            if self.owner[i] != p {
-                continue;
-            }
+        let mine = self.pieces[p as usize];
+        for i in mine.iter() {
             let cd = self.code[i];
             if !is_mobile(cd) || self.b.nk[i] == NodeKind::Hq {
                 continue;
@@ -510,6 +531,9 @@ impl Game {
     fn remove_piece(&mut self, i: usize) {
         let c = self.code[i];
         let o = self.owner[i];
+        if o < 4 {
+            self.pieces[o as usize].clear(i);
+        }
         if c == CIC {
             self.reveal_flag_of(o);
         }
@@ -520,6 +544,7 @@ impl Game {
 
     pub fn eliminate(&mut self, p: u8) {
         self.alive[p as usize] = false;
+        self.pieces[p as usize] = Bits::EMPTY;
         for i in 0..self.b.n {
             if self.owner[i] == p {
                 self.code[i] = EMPTY;
@@ -625,6 +650,8 @@ impl Game {
             self.code[from] = EMPTY;
             self.owner[from] = NOBODY;
             self.known[from] = EMPTY;
+            self.pieces[p as usize].clear(from);
+            self.pieces[p as usize].set(to);
             self.quiet += 1;
             h.fight = Fight::Moved;
         } else {
@@ -641,6 +668,7 @@ impl Game {
                     self.code[to] = att;
                     self.owner[to] = p;
                     self.known[to] = EMPTY;
+                    self.pieces[p as usize].set(to);
                     self.eliminate(victim);
                 }
                 Fight::BothDie => {
@@ -654,6 +682,7 @@ impl Game {
                     self.owner[to] = p;
                     self.known[to] = seen;
                     self.clear_square(mv.from); // the attacker lives on
+                    self.pieces[p as usize].set(to);
                 }
                 Fight::DefenderWins => {
                     self.remove_piece(from);
@@ -1391,6 +1420,15 @@ impl Game {
                 }
             }
         }
+        // Determinization rewrites `code`/`owner` directly; restore the
+        // per-seat occupancy index from the final board.
+        g.pieces = [Bits::EMPTY; 4];
+        for i in 0..g.b.n {
+            let o = g.owner[i];
+            if o < 4 && g.code[i] != EMPTY {
+                g.pieces[o as usize].set(i);
+            }
+        }
         g
     }
 
@@ -1489,6 +1527,44 @@ mod tests {
     /// The search keeps its move list on the stack (`MoveList`), so the bound
     /// `MAX_MOVES` must really hold. Random play on the biggest map is a decent
     /// upper-bound probe: every army starts full, and engineers get loose.
+    #[test]
+    fn seat_occupancy_index_tracks_owner_and_code() {
+        fn check(g: &Game) {
+            for p in 0..4usize {
+                for i in 0..g.b.n {
+                    let want = g.owner[i] == p as u8 && g.code[i] != EMPTY;
+                    assert_eq!(g.pieces[p].get(i), want, "seat {} node {}", p, i);
+                }
+            }
+        }
+        for map in [MapKind::Two, MapKind::Four] {
+            let b = Arc::new(Board::new(map));
+            let mut g = Game::new(b.clone(), Visibility::Dark);
+            let mut rng = Rng::new(map as u64 + 3);
+            for p in 0..4u8 {
+                if g.seats[p as usize] {
+                    for (n, c) in crate::setup::random_layout(&b, p, &mut rng) {
+                        g.force_place(p, n, c);
+                    }
+                }
+            }
+            check(&g);
+            let mut guard = 0;
+            while g.status == Status::Playing && guard < 120 {
+                let ms = g.legal_moves();
+                if ms.is_empty() {
+                    break;
+                }
+                let i = rng.below(ms.len() as u32) as usize;
+                g.apply(ms[i]);
+                check(&g);
+                guard += 1;
+            }
+            let d = g.determinize(0, &mut rng);
+            check(&d);
+        }
+    }
+
     #[test]
     fn move_list_bound_holds_on_both_maps() {
         for map in [MapKind::Two, MapKind::Four] {
