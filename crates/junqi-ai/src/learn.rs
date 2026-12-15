@@ -75,6 +75,53 @@ fn accuracy(model: &BeliefModel, xs: &[[f32; NFEAT]], ys: &[u8]) -> f32 {
     ok as f32 / ys.len() as f32
 }
 
+/// Play one self-play game and collect its labeled samples. Each game has its
+/// own RNG streams, so games are independent and can run on any thread; the
+/// samples and the bot decisions are the same as in a serial run.
+fn selfplay_one(
+    cfg: &LearnCfg,
+    board: &Arc<Board>,
+    seats: [bool; 4],
+    w: &Weights,
+    gi: u32,
+) -> Vec<Sample> {
+    let mut rng = Rng::new(cfg.seed + gi as u64 * 104729);
+    let mut g = Game::with_seats(board.clone(), Visibility::Dark, seats);
+    let mut a = PimcBot::new(cfg.seed + gi as u64, w.clone(), cfg.depth, cfg.samples);
+    let mut b = PimcBot::new(cfg.seed + gi as u64 + 999, w.clone(), cfg.depth, cfg.samples);
+    // The games themselves run in parallel, so one bot must stay single
+    // threaded.
+    a.threads = 1;
+    b.threads = 1;
+    let la = a.layout(board, 0, &mut rng);
+    let lb = b.layout(board, 2, &mut rng);
+    for &(n, c) in &la {
+        g.force_place(0, n, c);
+    }
+    for &(n, c) in &lb {
+        g.force_place(2, n, c);
+    }
+    while g.status == Status::Playing && g.ply < cfg.max_ply {
+        let seat = g.turn;
+        let mv = if seat == 0 {
+            a.choose(&g, 0)
+        } else if seat == 2 {
+            b.choose(&g, 2)
+        } else {
+            None
+        };
+        match mv {
+            Some(m) => {
+                g.apply(m);
+            }
+            None => break,
+        }
+    }
+    let mut out = Vec::new();
+    collect_samples(&g, &mut out);
+    out
+}
+
 /// Play self-play games, collect labeled samples, train the model. Reports
 /// progress once per epoch. Returns the trained model.
 pub fn learn_belief(
@@ -99,45 +146,52 @@ pub fn learn_belief_to(
     };
     let mut all: Vec<Sample> = Vec::new();
     let w = Weights::default();
-    for game in 0..cfg.games {
-        let mut rng = Rng::new(cfg.seed + game as u64 * 104729);
-        let mut g = Game::with_seats(board.clone(), Visibility::Dark, seats);
-        let mut a = PimcBot::new(cfg.seed + game as u64, w.clone(), cfg.depth, cfg.samples);
-        let mut b = PimcBot::new(cfg.seed + game as u64 + 999, w.clone(), cfg.depth, cfg.samples);
-        let la = a.layout(&board, 0, &mut rng);
-        let lb = b.layout(&board, 2, &mut rng);
-        for &(n, c) in &la {
-            g.force_place(0, n, c);
-        }
-        for &(n, c) in &lb {
-            g.force_place(2, n, c);
-        }
-        while g.status == Status::Playing && g.ply < cfg.max_ply {
-            let seat = g.turn;
-            let mv = if seat == 0 {
-                a.choose(&g, 0)
-            } else if seat == 2 {
-                b.choose(&g, 2)
-            } else {
-                None
-            };
-            match mv {
-                Some(m) => {
-                    g.apply(m);
+    // Games are independent. Run a batch of up to 50 games across the cores,
+    // then append their samples in game order, so the sample sequence (and
+    // therefore the trained weights) is identical to a serial run.
+    let threads = crate::progress::cores().max(1);
+    let chunk = 50usize.max(threads).min(cfg.games.max(1) as usize);
+    let mut game = 0u32;
+    while game < cfg.games {
+        let end = (game as usize + chunk).min(cfg.games as usize) as u32;
+        let count = (end - game) as usize;
+        let part: Vec<(u32, Vec<Sample>)> = std::thread::scope(|sc| {
+            let workers = threads.min(count).max(1);
+            let per = count.div_ceil(workers);
+            let mut hs = Vec::new();
+            for t in 0..workers {
+                let lo = game + (t * per) as u32;
+                let hi = (game + ((t + 1) * per) as u32).min(end);
+                if lo >= hi {
+                    continue;
                 }
-                None => break,
+                let board = board.clone();
+                let w = w.clone();
+                hs.push(sc.spawn(move || {
+                    (lo..hi)
+                        .map(|gi| (gi, selfplay_one(cfg, &board, seats, &w, gi)))
+                        .collect::<Vec<_>>()
+                }));
+            }
+            let mut out = Vec::with_capacity(count);
+            for h in hs {
+                out.extend(h.join().expect("learn worker"));
+            }
+            out
+        });
+        for (gi, samples) in part {
+            all.extend(samples);
+            if (gi + 1) % 50 == 0 {
+                on_log(&LearnLog {
+                    game: gi + 1,
+                    samples: all.len(),
+                    epoch: 0,
+                    loss: 0.0,
+                    accuracy: 0.0,
+                });
             }
         }
-        collect_samples(&g, &mut all);
-        if (game + 1) % 50 == 0 {
-            on_log(&LearnLog {
-                game: game + 1,
-                samples: all.len(),
-                epoch: 0,
-                loss: 0.0,
-                accuracy: 0.0,
-            });
-        }
+        game = end;
     }
 
     let xs: Vec<[f32; NFEAT]> = all.iter().map(|s| s.f).collect();
@@ -145,15 +199,23 @@ pub fn learn_belief_to(
     let mut model = BeliefModel::new();
     let mut rng = Rng::new(cfg.seed ^ 0xABCD);
     let mut acc = 0.0f32;
+    let batch = 64usize.max(1);
+    let mut idx: Vec<usize> = (0..xs.len()).collect();
+    let mut bx: Vec<[f32; NFEAT]> = Vec::with_capacity(batch);
+    let mut by: Vec<u8> = Vec::with_capacity(batch);
     for epoch in 0..cfg.epochs {
-        // Shuffle samples each epoch for SGD.
-        let mut idx: Vec<usize> = (0..xs.len()).collect();
+        // Shuffle samples each epoch for SGD (from the identity order, as a
+        // fresh index list would be).
+        for (i, v) in idx.iter_mut().enumerate() {
+            *v = i;
+        }
         rng.shuffle(&mut idx);
         let mut loss = 0.0f32;
-        let batch = 64usize.max(1);
         for chunk in idx.chunks(batch) {
-            let bx: Vec<[f32; NFEAT]> = chunk.iter().map(|&i| xs[i]).collect();
-            let by: Vec<u8> = chunk.iter().map(|&i| ys[i]).collect();
+            bx.clear();
+            by.clear();
+            bx.extend(chunk.iter().map(|&i| xs[i]));
+            by.extend(chunk.iter().map(|&i| ys[i]));
             loss += model.train_step(&bx, &by, cfg.lr);
         }
         acc = accuracy(&model, &xs, &ys);

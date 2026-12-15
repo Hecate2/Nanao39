@@ -113,7 +113,7 @@ fn value(worlds: &[Game], depth: u32, team: u8, w: &Weights, k: usize) -> f32 {
             c.turn = turn;
             // An illegal move only means "this world is ruled out by the
             // observed move", not an error.
-            if c.apply_reported(mv, Reported::Auto).is_err() {
+            if c.apply_reported_silent(mv, Reported::Auto).is_err() {
                 continue;
             }
             children.push(c);
@@ -207,7 +207,7 @@ fn root_value(
     for g in worlds {
         let mut c = g.clone_light();
         c.turn = seat;
-        if c.apply_reported(mv, Reported::Auto).is_err() {
+        if c.apply_reported_silent(mv, Reported::Auto).is_err() {
             continue;
         }
         children.push(c);

@@ -76,6 +76,11 @@ pub struct Board {
     pub nk: [NodeKind; MAX_NODES],
     /// Camp index 0..3 (north, east, south, west) or -1 for the centre.
     pub home: [i8; MAX_NODES],
+    /// Local row 1..=6 for camp points, 0 for the centre. Precomputed so
+    /// `local_row` is a table lookup instead of a division in hot loops.
+    pub row: [u8; MAX_NODES],
+    /// True for points on the railway (see `on_rail`).
+    pub rail_point: [bool; MAX_NODES],
     /// One road step.
     pub road: [Vec<u32>; MAX_NODES],
     /// One railway step (engineers may turn here).
@@ -132,6 +137,8 @@ impl Board {
             y: [0; MAX_NODES],
             nk: [NodeKind::Post; MAX_NODES],
             home: [-1; MAX_NODES],
+            row: [0; MAX_NODES],
+            rail_point: [false; MAX_NODES],
             road: from_fn(|_| Vec::new()),
             rail: from_fn(|_| Vec::new()),
             lines: Vec::new(),
@@ -161,13 +168,9 @@ impl Board {
     }
 
     /// 1..=6 for camp nodes, 0 for the centre.
+    #[inline]
     pub fn local_row(&self, id: u32) -> usize {
-        let h = self.home[id as usize];
-        if h < 0 {
-            return 0;
-        }
-        let base = self.camp_base[h as usize];
-        (((id as i32 - base) / 5) + 1) as usize
+        self.row[id as usize] as usize
     }
 
     fn build_four(&mut self) {
@@ -185,6 +188,7 @@ impl Board {
                     self.y[id] = y;
                     self.nk[id] = kind_of(r, c);
                     self.home[id] = camp as i8;
+                    self.row[id] = r as u8;
                 }
             }
         }
@@ -278,6 +282,7 @@ impl Board {
                     self.y[id] = y;
                     self.nk[id] = kind_of(r, c);
                     self.home[id] = camp as i8;
+                    self.row[id] = r as u8;
                 }
             }
             self.camp_roads(camp);
@@ -353,6 +358,9 @@ impl Board {
                 }
             }
         }
+        for i in 0..self.n {
+            self.rail_point[i] = !self.rail[i].is_empty();
+        }
         for camp in 0..4usize {
             if !self.camp_exists[camp] {
                 continue;
@@ -406,8 +414,9 @@ impl Board {
     }
 
     /// Is this node a railway point?
+    #[inline]
     pub fn on_rail(&self, id: u32) -> bool {
-        !self.rail[id as usize].is_empty()
+        self.rail_point[id as usize]
     }
 
     /// True when `from -> to` is a railway move that no non-engineer can make:

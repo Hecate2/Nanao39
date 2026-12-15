@@ -8,7 +8,7 @@ pub mod setup;
 
 pub use bits::Bits;
 pub use board::{Board, MapKind, NodeKind, MAX_NODES};
-pub use game::{Game, Hist, MoveList, Mv, Reported, Status, Visibility, MAX_MOVES, NOBODY};
+pub use game::{BeliefCache, Game, Hist, MoveList, Mv, Reported, Status, Visibility, MAX_MOVES, NOBODY};
 pub use json::Json;
 pub use piece::{
     code_count, fight, is_mobile, rank, Fight, ARM, BAT, BOMB, BRG, CIC, COY, DIV, EMPTY, ENG,

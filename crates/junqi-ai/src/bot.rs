@@ -96,7 +96,7 @@ impl Bot for GreedyBot {
             for (i, &mv) in moves.iter().enumerate() {
                 let mut c = det.clone_light();
                 c.turn = seat;
-                c.apply(mv);
+                c.apply_silent(mv);
                 total[i] += eval(&c, team, &self.w) - shuffle_penalty(g, seat, mv);
             }
         }
@@ -310,8 +310,45 @@ impl PimcBot {
     }
 }
 
-/// Score every root move in one sampled world. Anything that is not passed in
-/// is read from the sample, so this can run on any thread.
+/// Score one root move in one sampled world. Pure in its inputs, so it can run
+/// on any thread. `apply_silent` avoids a history allocation: the search never
+/// reads the move log of its own position. Every root move gets a full window:
+/// averaging *bounds* over samples misranks moves; PVS stays inside the tree.
+/// No shuffle penalty here: a determinized clone has no move log, and depth>=1
+/// search already values repeating a move correctly (measured: the penalty is
+/// harmful, 0.47 over 240 paired games — see docs/AI.md).
+fn score_move(
+    det: &Game,
+    seat: u8,
+    team: u8,
+    mv: Mv,
+    w: &Weights,
+    depth: u32,
+    quiet: bool,
+    pools: &Pools,
+    lmr: bool,
+) -> f32 {
+    let mut c = det.clone_light();
+    c.turn = seat;
+    c.apply_silent(mv);
+    if depth <= 1 {
+        eval(&c, team, w)
+    } else {
+        search(
+            &mut c,
+            depth - 1,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            team,
+            w,
+            quiet,
+            pools,
+            lmr,
+        )
+    }
+}
+
+/// Score every root move in one sampled world.
 fn score_sample(
     det: &Game,
     seat: u8,
@@ -323,39 +360,20 @@ fn score_sample(
     pools: &Pools,
     lmr: bool,
 ) -> Vec<f32> {
-    let mut scores = Vec::with_capacity(moves.len());
-    for &mv in moves {
-        let mut c = det.clone_light();
-        c.turn = seat;
-        c.apply(mv);
-        // Every root move gets a full window: averaging *bounds* over samples
-        // misranks moves. PVS stays inside the tree. No shuffle penalty here:
-        // a determinized clone has no move log, and depth>=1 search already
-        // values repeating a move correctly (measured: the penalty is harmful,
-        // 0.47 over 240 paired games — see docs/AI.md).
-        let v = if depth <= 1 {
-            eval(&c, team, w)
-        } else {
-            search(
-                &mut c,
-                depth - 1,
-                f32::NEG_INFINITY,
-                f32::INFINITY,
-                team,
-                w,
-                quiet,
-                pools,
-                lmr,
-            )
-        };
-        scores.push(v);
-    }
-    scores
+    moves
+        .iter()
+        .map(|&mv| score_move(det, seat, team, mv, w, depth, quiet, pools, lmr))
+        .collect()
 }
 
-/// Score a set of independent determinizations, optionally in parallel. The
-/// samples are independent, so this is the one place where one move can use
-/// all cores. The returned vector is aligned with `dets`.
+/// Score a set of independent determinizations, optionally in parallel.
+///
+/// Every (sample, root move) pair is an independent job: the samples are
+/// independent worlds and the root moves are scored with one full-window
+/// search each. Spreading these pairs over all threads uses every core even
+/// when there are fewer samples than cores, and the work queue balances the
+/// uneven cost of different root moves. Results do not depend on the order
+/// the jobs run in; the returned vector is aligned with `dets`.
 fn score_samples(
     dets: &[Game],
     seat: u8,
@@ -371,40 +389,56 @@ fn score_samples(
     if dets.is_empty() {
         return Vec::new();
     }
-    let nth = threads.clamp(1, dets.len());
-    if nth <= 1 {
+    let nm = moves.len();
+    let total = dets.len() * nm;
+    let nth = threads.clamp(1, total.max(1));
+    if nth <= 1 || total == 0 {
         return dets
             .iter()
             .map(|d| score_sample(d, seat, team, moves, w, depth, quiet, pools, lmr))
             .collect();
     }
-    let per = dets.len().div_ceil(nth);
-    std::thread::scope(|sc| {
-        let mut hs = Vec::new();
-        for t in 0..nth {
-            let lo = t * per;
-            let hi = ((t + 1) * per).min(dets.len());
-            if lo >= hi {
-                continue;
-            }
-            hs.push((
-                lo,
-                sc.spawn(move || {
-                    dets[lo..hi]
-                        .iter()
-                        .map(|d| score_sample(d, seat, team, moves, w, depth, quiet, pools, lmr))
-                        .collect::<Vec<_>>()
-                }),
-            ));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done: Vec<(usize, usize, f32)> = std::thread::scope(|sc| {
+        let mut hs = Vec::with_capacity(nth);
+        for _ in 0..nth {
+            let next = &next;
+            hs.push(sc.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let task = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if task >= total {
+                        break;
+                    }
+                    let s = task / nm;
+                    let m = task % nm;
+                    let v = score_move(
+                        &dets[s],
+                        seat,
+                        team,
+                        moves[m],
+                        w,
+                        depth,
+                        quiet,
+                        pools,
+                        lmr,
+                    );
+                    local.push((s, m, v));
+                }
+                local
+            }));
         }
-        let mut out: Vec<Vec<f32>> = vec![Vec::new(); dets.len()];
-        for (lo, h) in hs {
-            for (k, s) in h.join().expect("sample thread").into_iter().enumerate() {
-                out[lo + k] = s;
-            }
+        let mut merged = Vec::with_capacity(total);
+        for h in hs {
+            merged.extend(h.join().expect("sample thread"));
         }
-        out
-    })
+        merged
+    });
+    let mut out = vec![vec![0.0f32; nm]; dets.len()];
+    for (s, m, v) in done {
+        out[s][m] = v;
+    }
+    out
 }
 
 impl PimcBot {
@@ -586,17 +620,18 @@ impl Bot for PimcBot {
         };
         // 1. Determinize up front. This is serial on purpose: the rng stream of
         // the bot must not depend on how the work is spread over threads.
+        // The prior table and the belief constraints depend only on the
+        // position, so build them once instead of once per sample.
+        let prior = self.combined_prior(g, seat);
+        let belief = g.prepare_beliefs(seat, self.bounds, self.deaths, self.turns);
         let mut dets: Vec<Game> = Vec::with_capacity(samples as usize);
         for _ in 0..samples {
-            let prior = self.combined_prior(g, seat);
-            dets.push(g.determinize_guarded(
+            dets.push(g.determinize_with_cache(
                 seat,
                 &mut self.rng,
-                self.bounds,
-                self.deaths,
-                self.turns,
                 prior.as_deref(),
                 self.belief_guard,
+                &belief,
             ));
         }
         // 2. Score every sample. The samples are independent, so this is the

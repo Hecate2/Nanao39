@@ -204,6 +204,18 @@ pub struct Hist {
     pub fight: Fight,
 }
 
+/// Viewer-specific belief constraints derived from the board and move log.
+/// Pure function of the position, so one value can serve all sampled worlds
+/// of a single decision.
+pub struct BeliefCache {
+    lo: [u8; MAX_NODES],
+    no_mine: [bool; MAX_NODES],
+    no_bomb: [bool; MAX_NODES],
+    eng_flag: [bool; MAX_NODES],
+    last_arrival: [Option<u8>; MAX_NODES],
+    hints: Option<Vec<(u8, [u8; NUM_CODES])>>,
+}
+
 #[derive(Clone)]
 pub struct Game {
     pub b: Arc<Board>,
@@ -1058,7 +1070,20 @@ impl Game {
         prior: Option<&[f32]>,
         guard: f32,
     ) -> Game {
-        let mut g = self.clone_light();
+        let cache = self.prepare_beliefs(viewer, bounds, deaths, turns);
+        self.determinize_with_cache(viewer, rng, prior, guard, &cache)
+    }
+
+    /// Belief constraints that depend only on the position and the viewer,
+    /// not on the RNG or the prior. A bot samples several worlds from the
+    /// same position, so it builds this once per move and reuses it.
+    pub fn prepare_beliefs(
+        &self,
+        viewer: u8,
+        bounds: bool,
+        deaths: bool,
+        turns: bool,
+    ) -> BeliefCache {
         let (lo, no_mine, no_bomb) = self.beliefs(viewer, bounds);
         let eng_flag = self.engineer_flags(viewer, bounds && turns);
         // A piece that arrived at a point by moving cannot be a mine or the
@@ -1084,6 +1109,36 @@ impl Game {
         } else {
             None
         };
+        BeliefCache {
+            lo,
+            no_mine,
+            no_bomb,
+            eng_flag,
+            last_arrival,
+            hints,
+        }
+    }
+
+    /// Determinize using a `BeliefCache` from `prepare_beliefs`. Gives the
+    /// same result as `determinize_guarded` when the cache is prepared with
+    /// the same flags.
+    pub fn determinize_with_cache(
+        &self,
+        viewer: u8,
+        rng: &mut Rng,
+        prior: Option<&[f32]>,
+        guard: f32,
+        cache: &BeliefCache,
+    ) -> Game {
+        let mut g = self.clone_light();
+        let BeliefCache {
+            lo,
+            no_mine,
+            no_bomb,
+            eng_flag,
+            last_arrival,
+            hints,
+        } = cache;
         for p in 0..4u8 {
             if !self.seats[p as usize] || !self.alive[p as usize] {
                 continue;
@@ -1092,7 +1147,10 @@ impl Game {
             for c in 1..NUM_CODES as u8 {
                 avail[c as usize] = code_count(c);
             }
-            let mut unknown: Vec<usize> = Vec::new();
+            // At most 25 pieces per seat: keep `unknown` on the stack so the
+            // per-sample sampler does not allocate.
+            let mut unknown = [0usize; MAX_NODES];
+            let mut un = 0usize;
             for i in 0..self.b.n {
                 if self.owner[i] != p {
                     continue;
@@ -1101,22 +1159,23 @@ impl Game {
                 if v != EMPTY {
                     avail[v as usize] = avail[v as usize].saturating_sub(1);
                 } else {
-                    unknown.push(i);
+                    unknown[un] = i;
+                    un += 1;
                 }
             }
             // Never leave a hidden square holding the true code. Every slot
             // we do not explicitly fill below must be overwritten, otherwise
             // an impossible constraint would leak the real position to the
             // sampler. We fill all slots at the end.
-            for &i in &unknown {
-                g.code[i] = EMPTY;
+            for k in 0..un {
+                g.code[unknown[k]] = EMPTY;
             }
             // Remove pieces known to have died. This is sound per player: the
             // defender's owner is recorded in the history, so four-player
             // games can use the same inference as two-player games.
             let is_enemy = self.teams[p as usize] != self.teams[viewer as usize];
-            if is_enemy && !unknown.is_empty() {
-                if let Some(hs) = &hints {
+            if is_enemy && un > 0 {
+                if let Some(hs) = hints {
                     for (owner, hint) in hs {
                         if *owner != p {
                             continue;
@@ -1142,40 +1201,54 @@ impl Game {
                     }
                 }
             }
-            if unknown.is_empty() {
+            if un == 0 {
                 continue;
             }
             // A piece pinned to be an engineer by a railway turn or by
             // beating a known mine is certainly an engineer. Lock it in
             // before other codes can consume the engineer quota.
-            if bounds {
-                let forced: Vec<usize> = unknown
-                    .iter()
-                    .copied()
-                    .filter(|&i| eng_flag[i] && p != viewer)
-                    .collect();
-                for idx in forced {
-                    if avail[ENG as usize] > 0 {
-                        g.code[idx] = ENG;
-                        avail[ENG as usize] -= 1;
-                        unknown.retain(|&x| x != idx);
+            // (`eng_flag` is all false when bounds are off.)
+            let mut forced = [0usize; MAX_NODES];
+            let mut fn_ = 0usize;
+            for k in 0..un {
+                let i = unknown[k];
+                if eng_flag[i] && p != viewer {
+                    forced[fn_] = i;
+                    fn_ += 1;
+                }
+            }
+            for k in 0..fn_ {
+                if avail[ENG as usize] > 0 {
+                    let idx = forced[k];
+                    g.code[idx] = ENG;
+                    avail[ENG as usize] -= 1;
+                    if let Some(pos) = unknown[..un].iter().position(|&x| x == idx) {
+                        unknown.copy_within(pos + 1..un, pos);
+                        un -= 1;
                     }
                 }
             }
             // Flag must sit in an own headquarters.
             let mut flag_node: Option<usize> = None;
             if avail[FLAG as usize] > 0 {
-                let hqs: Vec<usize> = unknown
-                    .iter()
-                    .copied()
-                    .filter(|&i| {
-                        self.b.nk[i] == NodeKind::Hq && last_arrival[i] != Some(p)
-                    })
-                    .collect();
-                if let Some(&idx) = rng.pick(&hqs) {
+                let mut hqs = [0usize; MAX_NODES];
+                let mut hn = 0usize;
+                for k in 0..un {
+                    let i = unknown[k];
+                    if self.b.nk[i] == NodeKind::Hq && last_arrival[i] != Some(p) {
+                        hqs[hn] = i;
+                        hn += 1;
+                    }
+                }
+                if hn > 0 {
+                    let pick = rng.below(hn as u32) as usize;
+                    let idx = hqs[pick];
                     g.code[idx] = FLAG;
                     avail[FLAG as usize] -= 1;
-                    unknown.retain(|&x| x != idx);
+                    if let Some(pos) = unknown[..un].iter().position(|&x| x == idx) {
+                        unknown.copy_within(pos + 1..un, pos);
+                        un -= 1;
+                    }
                     flag_node = Some(idx);
                 }
             } else {
@@ -1183,43 +1256,49 @@ impl Game {
                 flag_node = (0..self.b.n)
                     .find(|&i| self.owner[i] == p && self.visible(viewer, i) == FLAG);
             }
-            let near_flag = |i: usize| match flag_node {
-                Some(f) => self.b.road[f].contains(&(i as u32)),
-                None => false,
-            };
+            // Road neighbours of the flag, for the structural guard prior.
+            let mut near = [false; MAX_NODES];
+            if let Some(f) = flag_node {
+                for &nb in &self.b.road[f] {
+                    near[nb as usize] = true;
+                }
+            }
             // Mines can only be in the last two rows. They are far more likely
             // on a road into the flag than anywhere else in the back area.
+            let mut cand = [0usize; MAX_NODES];
             while avail[MINE as usize] > 0 {
-                let cand: Vec<usize> = unknown
-                    .iter()
-                    .copied()
-                    .filter(|&i| {
-                        self.b.local_row(i as u32) >= 5
-                            && last_arrival[i] != Some(p)
-                            && !no_mine[i]
-                    })
-                    .collect();
-                let idx = if guard > 1.0 {
-                    let total: f32 = cand
-                        .iter()
-                        .map(|&i| if near_flag(i) { guard } else { 1.0 })
-                        .sum();
-                    if total <= 0.0 {
-                        None
-                    } else {
-                        let mut pick = (rng.next_u64() as f32 / u64::MAX as f32) * total;
-                        let mut chosen = None;
-                        for &i in &cand {
-                            pick -= if near_flag(i) { guard } else { 1.0 };
-                            if pick < 0.0 {
-                                chosen = Some(i);
-                                break;
-                            }
-                        }
-                        chosen.or_else(|| cand.last().copied())
+                let mut cn = 0usize;
+                for k in 0..un {
+                    let i = unknown[k];
+                    if self.b.row[i] as usize >= 5
+                        && last_arrival[i] != Some(p)
+                        && !no_mine[i]
+                    {
+                        cand[cn] = i;
+                        cn += 1;
                     }
+                }
+                if cn == 0 {
+                    break;
+                }
+                let idx = if guard > 1.0 {
+                    let mut total = 0.0f32;
+                    for k in 0..cn {
+                        total += if near[cand[k]] { guard } else { 1.0 };
+                    }
+                    let mut pick = (rng.next_u64() as f32 / u64::MAX as f32) * total;
+                    let mut chosen = None;
+                    for k in 0..cn {
+                        let i = cand[k];
+                        pick -= if near[i] { guard } else { 1.0 };
+                        if pick < 0.0 {
+                            chosen = Some(i);
+                            break;
+                        }
+                    }
+                    chosen.or(Some(cand[cn - 1]))
                 } else {
-                    rng.pick(&cand).copied()
+                    Some(cand[rng.below(cn as u32) as usize])
                 };
                 let idx = match idx {
                     Some(i) => i,
@@ -1227,7 +1306,10 @@ impl Game {
                 };
                 g.code[idx] = MINE;
                 avail[MINE as usize] -= 1;
-                unknown.retain(|&x| x != idx);
+                if let Some(pos) = unknown[..un].iter().position(|&x| x == idx) {
+                    unknown.copy_within(pos + 1..un, pos);
+                    un -= 1;
+                }
             }
             avail[MINE as usize] = 0;
             // Everything else at random from what is left. These are the
@@ -1235,8 +1317,9 @@ impl Game {
             // a piece that moved is not a mine/flag, an unmoved piece on the
             // front row is not a bomb, the flag is in a headquarters and a
             // mine in the back two rows.
-            for &idx in unknown.iter() {
-                let row = self.b.local_row(idx as u32);
+            for k in 0..un {
+                let idx = unknown[k];
+                let row = self.b.row[idx] as usize;
                 let moved = last_arrival[idx] == Some(p);
                 let usable = |c: usize| {
                     avail[c] > 0
@@ -1258,7 +1341,7 @@ impl Game {
                     }
                     // Bombs screen the flag too: a mine sweeper that clears a
                     // mine should run into a bomb.
-                    if c == BOMB as usize && near_flag(idx) {
+                    if c == BOMB as usize && near[idx] {
                         w *= guard;
                     }
                     w

@@ -128,6 +128,7 @@ pub fn quick_value(code: u8) -> f32 {
 
 /// How far a piece has pushed forward: 0 at its own back line, 5 at its own
 /// front line, up to about 12 on the far back line of the enemy.
+#[inline]
 pub fn progress(g: &Game, owner: u8, node: usize) -> f32 {
     if g.b.nk[node] == NodeKind::Camp {
         return 0.0;
@@ -136,7 +137,7 @@ pub fn progress(g: &Game, owner: u8, node: usize) -> f32 {
     if h < 0 {
         return 6.0;
     }
-    let row = g.b.local_row(node as u32) as f32;
+    let row = g.b.row[node] as f32;
     let h = h as u8;
     if h == owner {
         6.0 - row
@@ -274,12 +275,14 @@ pub fn terms(g: &Game, team: u8, w: &Weights) -> Terms {
     } else {
         None
     };
+    let dyn_cnt =
+        w.eng > 0.0 || w.bomb_big > 0.0 || w.cic_safe > 0.0 || w.mine_lock > 0.0;
     // Piece counts per team, for value that depends on the phase of the game.
     // A 工兵 is worth little once the mines are gone; a 炸弹 is worth little
     // once the big pieces are gone; a 地雷 is unbeatable once nobody can clear
     // it. Static values get all of these wrong in the endgame.
     let mut cnt = [[0u32; NUM_CODES]; 2];
-    if w.eng > 0.0 || w.bomb_big > 0.0 || w.cic_safe > 0.0 || w.mine_lock > 0.0 {
+    if dyn_cnt {
         for i in 0..g.b.n {
             let c = g.code[i];
             if c != EMPTY && g.owner[i] != NOBODY {
@@ -287,23 +290,47 @@ pub fn terms(g: &Game, team: u8, w: &Weights) -> Terms {
             }
         }
     }
-    for i in 0..g.b.n {
-        let c = g.code[i];
+    let b = &*g.b;
+    let code = &g.code;
+    let owner = &g.owner;
+    let teams = &g.teams;
+    let n = b.n;
+    let mut material = 0.0f32;
+    let mut position = 0.0f32;
+    let mut risk_total = 0.0f32;
+    for i in 0..n {
+        let c = code[i];
         if c == EMPTY {
             continue;
         }
-        let p = g.owner[i];
-        let mine_team = g.teams[p as usize];
+        let p = owner[i];
+        let mine_team = teams[p as usize];
         let own = mine_team == team;
         let sign = if own { 1.0 } else { -1.0 };
-        let mut pos = 0.0;
-        let mut risk = 0.0;
+        let mut pos = 0.0f32;
+        let mut risk = 0.0f32;
+        let h = b.home[i];
         if c != MINE && c != FLAG {
-            pos += w.advance * progress(g, p, i);
-            if g.b.on_rail(i as u32) {
+            let is_camp = b.nk[i] == NodeKind::Camp;
+            let prog = if is_camp {
+                0.0
+            } else if h < 0 {
+                6.0
+            } else {
+                let row = b.row[i] as f32;
+                if h == p as i8 {
+                    6.0 - row
+                } else if teams[h as usize] == mine_team {
+                    2.0
+                } else {
+                    5.0 + row
+                }
+            };
+            pos += w.advance * prog;
+            if b.rail_point[i] {
                 pos += w.rail;
             }
-            if g.b.nk[i as usize] == NodeKind::Camp {
+            if is_camp {
                 pos += w.camp;
             }
             let et = 1 - mine_team as usize;
@@ -325,7 +352,7 @@ pub fn terms(g: &Game, team: u8, w: &Weights) -> Terms {
                 let mut enemy = false;
                 for o in 0..4u8 {
                     if near[i] & (1 << o) != 0 {
-                        if g.teams[o as usize] == mine_team {
+                        if teams[o as usize] == mine_team {
                             friend = true;
                         } else {
                             enemy = true;
@@ -341,7 +368,7 @@ pub fn terms(g: &Game, team: u8, w: &Weights) -> Terms {
                 }
             }
         }
-        if g.b.home[i as usize] < 0 {
+        if h < 0 {
             pos += w.center;
         }
         if c == MINE && w.mine_lock > 0.0 {
@@ -350,10 +377,13 @@ pub fn terms(g: &Game, team: u8, w: &Weights) -> Terms {
                 pos += w.mine_lock;
             }
         }
-        out.material += sign * w.mat[c as usize];
-        out.position += sign * pos;
-        out.risk += sign * risk;
+        material += sign * w.mat[c as usize];
+        position += sign * pos;
+        risk_total += sign * risk;
     }
+    out.material = material;
+    out.position = position;
+    out.risk = risk_total;
     // How well the flag is screened. One pass over the board, not one per seat:
     // the old loop walked every node four times and was a large share of `eval`.
     if w.hq_guard != 0.0 || w.flag_danger != 0.0 {

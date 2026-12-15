@@ -426,7 +426,14 @@ fn main() {
     // One game at a time may use every core. The self-play generators already
     // run many games in parallel, so their bots stay single threaded.
     if cmd != "learn" && cmd != "train" {
-        junqi_ai::set_default_threads(junqi_ai::progress::cores());
+        // JUNQI_THREADS overrides the core count, e.g. to leave cores free or
+        // to benchmark how a fixed budget scales with thread count.
+        let threads = std::env::var("JUNQI_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(junqi_ai::progress::cores);
+        junqi_ai::set_default_threads(threads);
     }
     match cmd.as_str() {
         "bench" => bench(&args),
