@@ -257,13 +257,76 @@ impl Terms {
     }
 }
 
+/// Positional value of a mobile piece at each node for one `Weights`: the
+/// advance, railway and camp terms, split by the piece's relation to the node
+/// (own camp, ally camp, enemy camp). It depends only on the board and the
+/// weights, so a search builds it once instead of doing a multiply and a few
+/// branches for every piece on every leaf.
+#[derive(Clone)]
+pub struct PosTable {
+    pub own: [f32; MAX_NODES],
+    pub ally: [f32; MAX_NODES],
+    pub enemy: [f32; MAX_NODES],
+}
+
+impl PosTable {
+    pub fn new(b: &Board, w: &Weights) -> PosTable {
+        let mut own = [0.0f32; MAX_NODES];
+        let mut ally = [0.0f32; MAX_NODES];
+        let mut enemy = [0.0f32; MAX_NODES];
+        for i in 0..b.n {
+            let rail = b.rail_point[i];
+            if b.nk[i] == NodeKind::Camp {
+                // progress is 0 in a camp; no camp point is on a railway.
+                let v = w.advance * 0.0;
+                let v = v + if rail { w.rail } else { 0.0 };
+                let v = v + w.camp;
+                own[i] = v;
+                ally[i] = v;
+                enemy[i] = v;
+                continue;
+            }
+            let build = |prog: f32| {
+                let mut v = w.advance * prog;
+                if rail {
+                    v += w.rail;
+                }
+                v
+            };
+            if b.home[i] < 0 {
+                let v = build(6.0);
+                own[i] = v;
+                ally[i] = v;
+                enemy[i] = v;
+            } else {
+                let row = b.row[i] as f32;
+                own[i] = build(6.0 - row);
+                ally[i] = build(2.0);
+                enemy[i] = build(5.0 + row);
+            }
+        }
+        PosTable { own, ally, enemy }
+    }
+}
+
 /// Score of a position for one team (zero sum between the two teams).
 pub fn eval(g: &Game, team: u8, w: &Weights) -> f32 {
     terms(g, team, w).total()
 }
 
+/// Score using a precomputed `PosTable`.
+pub fn eval_t(g: &Game, team: u8, w: &Weights, tbl: &PosTable) -> f32 {
+    terms_t(g, team, w, tbl).total()
+}
+
 /// The same score, split into parts.
 pub fn terms(g: &Game, team: u8, w: &Weights) -> Terms {
+    let tbl = PosTable::new(&g.b, w);
+    terms_t(g, team, w, &tbl)
+}
+
+/// `terms` with a precomputed positional table.
+pub fn terms_t(g: &Game, team: u8, w: &Weights, tbl: &PosTable) -> Terms {
     let mut out = Terms::default();
     let near = if w.hanging > 0.0 || w.flag_danger > 0.0 {
         Some(neighbours(g))
@@ -294,92 +357,105 @@ pub fn terms(g: &Game, team: u8, w: &Weights) -> Terms {
     let code = &g.code;
     let owner = &g.owner;
     let teams = &g.teams;
-    let n = b.n;
     let mut material = 0.0f32;
     let mut position = 0.0f32;
     let mut risk_total = 0.0f32;
-    for i in 0..n {
-        let c = code[i];
-        if c == EMPTY {
-            continue;
-        }
-        let p = owner[i];
-        let mine_team = teams[p as usize];
-        let own = mine_team == team;
-        let sign = if own { 1.0 } else { -1.0 };
-        let mut pos = 0.0f32;
-        let mut risk = 0.0f32;
-        let h = b.home[i];
-        if c != MINE && c != FLAG {
-            let is_camp = b.nk[i] == NodeKind::Camp;
-            let prog = if is_camp {
-                0.0
-            } else if h < 0 {
-                6.0
-            } else {
-                let row = b.row[i] as f32;
-                if h == p as i8 {
-                    6.0 - row
+    if !dyn_cnt && near.is_none() {
+        // Common case (the default weights): only material and position.
+        for i in 0..b.n {
+            let c = code[i];
+            if c == EMPTY {
+                continue;
+            }
+            let p = owner[i];
+            let mine_team = teams[p as usize];
+            let sign = if mine_team == team { 1.0 } else { -1.0 };
+            let h = b.home[i];
+            let mut pos = 0.0f32;
+            if c != MINE && c != FLAG {
+                pos += if h < 0 || h == p as i8 {
+                    tbl.own[i]
                 } else if teams[h as usize] == mine_team {
-                    2.0
+                    tbl.ally[i]
                 } else {
-                    5.0 + row
+                    tbl.enemy[i]
+                };
+            }
+            if h < 0 {
+                pos += w.center;
+            }
+            material += sign * w.mat[c as usize];
+            position += sign * pos;
+        }
+    } else {
+        for i in 0..b.n {
+            let c = code[i];
+            if c == EMPTY {
+                continue;
+            }
+            let p = owner[i];
+            let mine_team = teams[p as usize];
+            let own = mine_team == team;
+            let sign = if own { 1.0 } else { -1.0 };
+            let mut pos = 0.0f32;
+            let mut risk = 0.0f32;
+            let h = b.home[i];
+            if c != MINE && c != FLAG {
+                pos += if h < 0 || h == p as i8 {
+                    tbl.own[i]
+                } else if teams[h as usize] == mine_team {
+                    tbl.ally[i]
+                } else {
+                    tbl.enemy[i]
+                };
+                let et = 1 - mine_team as usize;
+                if c == ENG && w.eng > 0.0 {
+                    pos += w.eng * cnt[et][MINE as usize] as f32;
                 }
-            };
-            pos += w.advance * prog;
-            if b.rail_point[i] {
-                pos += w.rail;
-            }
-            if is_camp {
-                pos += w.camp;
-            }
-            let et = 1 - mine_team as usize;
-            if c == ENG && w.eng > 0.0 {
-                pos += w.eng * cnt[et][MINE as usize] as f32;
-            }
-            if c == BOMB && w.bomb_big > 0.0 {
-                let big = cnt[et][CIC as usize]
-                    + cnt[et][ARM as usize]
-                    + cnt[et][DIV as usize]
-                    + cnt[et][BRG as usize];
-                pos += w.bomb_big * big as f32;
-            }
-            if c == CIC && w.cic_safe > 0.0 && cnt[et][BOMB as usize] == 0 {
-                pos += w.cic_safe;
-            }
-            if let Some(near) = &near {
-                let mut friend = false;
-                let mut enemy = false;
-                for o in 0..4u8 {
-                    if near[i] & (1 << o) != 0 {
-                        if teams[o as usize] == mine_team {
-                            friend = true;
-                        } else {
-                            enemy = true;
+                if c == BOMB && w.bomb_big > 0.0 {
+                    let big = cnt[et][CIC as usize]
+                        + cnt[et][ARM as usize]
+                        + cnt[et][DIV as usize]
+                        + cnt[et][BRG as usize];
+                    pos += w.bomb_big * big as f32;
+                }
+                if c == CIC && w.cic_safe > 0.0 && cnt[et][BOMB as usize] == 0 {
+                    pos += w.cic_safe;
+                }
+                if let Some(near) = &near {
+                    let mut friend = false;
+                    let mut enemy = false;
+                    for o in 0..4u8 {
+                        if near[i] & (1 << o) != 0 {
+                            if teams[o as usize] == mine_team {
+                                friend = true;
+                            } else {
+                                enemy = true;
+                            }
+                        }
+                    }
+                    if enemy {
+                        let danger = threats.map(|t| t[i]).unwrap_or(0.0);
+                        if danger > 0.0 {
+                            let scale = if friend { 0.25 } else { 0.8 };
+                            risk -= w.hanging * w.mat[c as usize] * danger * scale;
                         }
                     }
                 }
-                if enemy {
-                    let danger = threats.map(|t| t[i]).unwrap_or(0.0);
-                    if danger > 0.0 {
-                        let scale = if friend { 0.25 } else { 0.8 };
-                        risk -= w.hanging * w.mat[c as usize] * danger * scale;
-                    }
+            }
+            if h < 0 {
+                pos += w.center;
+            }
+            if c == MINE && w.mine_lock > 0.0 {
+                let et = 1 - mine_team as usize;
+                if cnt[et][ENG as usize] == 0 && cnt[et][BOMB as usize] == 0 {
+                    pos += w.mine_lock;
                 }
             }
+            material += sign * w.mat[c as usize];
+            position += sign * pos;
+            risk_total += sign * risk;
         }
-        if h < 0 {
-            pos += w.center;
-        }
-        if c == MINE && w.mine_lock > 0.0 {
-            let et = 1 - mine_team as usize;
-            if cnt[et][ENG as usize] == 0 && cnt[et][BOMB as usize] == 0 {
-                pos += w.mine_lock;
-            }
-        }
-        material += sign * w.mat[c as usize];
-        position += sign * pos;
-        risk_total += sign * risk;
     }
     out.material = material;
     out.position = position;
@@ -387,7 +463,7 @@ pub fn terms(g: &Game, team: u8, w: &Weights) -> Terms {
     // How well the flag is screened. One pass over the board, not one per seat:
     // the old loop walked every node four times and was a large share of `eval`.
     if w.hq_guard != 0.0 || w.flag_danger != 0.0 {
-        for i in 0..g.b.n {
+        for i in 0..b.n {
             if g.code[i] != FLAG {
                 continue;
             }
@@ -424,7 +500,7 @@ pub fn terms(g: &Game, team: u8, w: &Weights) -> Terms {
     // moves. The search is too shallow to see a raid forming, and the static
     // position term rewards advancing without knowing *where* the flags are.
     if w.race > 0.0 {
-        for i in 0..g.b.n {
+        for i in 0..b.n {
             if g.code[i] != FLAG || g.owner[i] == NOBODY {
                 continue;
             }

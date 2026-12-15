@@ -143,9 +143,7 @@ impl Room {
             if c == EMPTY || c as usize >= NUM_CODES {
                 return Err(format!("bad piece code {}", c));
             }
-            g.code[n as usize] = c;
-            g.owner[n as usize] = seat as u8;
-            g.known[n as usize] = EMPTY;
+            g.force_place(seat as u8, n, c);
         }
         self.report_seat = seat;
         self.version += 1;

@@ -2,7 +2,7 @@ use std::mem::MaybeUninit;
 
 use junqi_core::*;
 
-use crate::eval::{eval, quick_value, Weights};
+use crate::eval::{eval_t, quick_value, PosTable, Weights};
 
 pub const WIN: f32 = 1.0e6;
 /// Late-move reduction: moves at or after this rank in the ordering are searched
@@ -64,6 +64,7 @@ fn chance_value(
     depth: u32,
     team: u8,
     w: &Weights,
+    tbl: &PosTable,
     quiet: bool,
     pools: &Pools,
     lmr: bool,
@@ -122,13 +123,14 @@ fn chance_value(
             continue;
         }
         v += (p / total)
-            * search(
+            * search_t(
                 &mut c,
                 depth - 1,
                 f32::NEG_INFINITY,
                 f32::INFINITY,
                 team,
                 w,
+                tbl,
                 quiet,
                 pools,
                 lmr,
@@ -138,7 +140,8 @@ fn chance_value(
 }
 
 /// Depth limited alpha-beta search. Values are from the point of view of
-/// `team`; both players of a team share one value.
+/// `team`; both players of a team share one value. Builds the positional
+/// table once for the whole tree.
 pub fn search(
     g: &mut Game,
     depth: u32,
@@ -146,6 +149,23 @@ pub fn search(
     beta0: f32,
     team: u8,
     w: &Weights,
+    quiet: bool,
+    pools: &Pools,
+    lmr: bool,
+) -> f32 {
+    let tbl = PosTable::new(&g.b, w);
+    search_t(g, depth, alpha0, beta0, team, w, &tbl, quiet, pools, lmr)
+}
+
+/// `search` with a positional table built by the caller.
+pub fn search_t(
+    g: &mut Game,
+    depth: u32,
+    alpha0: f32,
+    beta0: f32,
+    team: u8,
+    w: &Weights,
+    tbl: &PosTable,
     quiet: bool,
     pools: &Pools,
     lmr: bool,
@@ -163,18 +183,18 @@ pub fn search(
     }
     if depth == 0 {
         return if quiet {
-            quiesce(g, QUIESCE_DEPTH, alpha0, beta0, team, w)
+            quiesce_t(g, QUIESCE_DEPTH, alpha0, beta0, team, w, tbl)
         } else {
-            eval(g, team, w)
+            eval_t(g, team, w, tbl)
         };
     }
     if g.teams[g.turn as usize] != team {
-        return -search(g, depth, -beta0, -alpha0, 1 - team, w, quiet, pools, lmr);
+        return -search_t(g, depth, -beta0, -alpha0, 1 - team, w, tbl, quiet, pools, lmr);
     }
     let mut moves = MoveList::new();
     g.gen_into(&mut moves);
     if moves.is_empty() {
-        return eval(g, team, w);
+        return eval_t(g, team, w, tbl);
     }
     let mut keys = order_keys(g, &moves);
     let mut alpha = alpha0;
@@ -190,7 +210,7 @@ pub fn search(
         // would give the mover knowledge it does not have.
         let hidden = g.code[mv.to as usize] != EMPTY && g.known[mv.to as usize] == EMPTY;
         let chance = if hidden {
-            chance_value(g, mv, depth, team, w, quiet, pools, lmr)
+            chance_value(g, mv, depth, team, w, tbl, quiet, pools, lmr)
         } else {
             None
         };
@@ -208,13 +228,13 @@ pub fn search(
                 let reduce = lmr && !first && depth >= LMR_MIN_DEPTH && i >= LMR_FIRST
                     && g.code[mv.to as usize] == EMPTY;
                 let mut v = if first {
-                    search(&mut c, depth - 1, alpha, beta0, team, w, quiet, pools, lmr)
+                    search_t(&mut c, depth - 1, alpha, beta0, team, w, tbl, quiet, pools, lmr)
                 } else {
                     let d = if reduce { depth - 2 } else { depth - 1 };
-                    search(&mut c, d, alpha, alpha + 1.0, team, w, quiet, pools, lmr)
+                    search_t(&mut c, d, alpha, alpha + 1.0, team, w, tbl, quiet, pools, lmr)
                 };
                 if !first && v > alpha && v < beta0 {
-                    v = search(&mut c, depth - 1, alpha, beta0, team, w, quiet, pools, lmr);
+                    v = search_t(&mut c, depth - 1, alpha, beta0, team, w, tbl, quiet, pools, lmr);
                 }
                 v
             }
@@ -237,6 +257,20 @@ pub fn search(
 /// horizon effect: a capture that is left hanging at the depth limit still
 /// gets punished.
 pub fn quiesce(g: &mut Game, q: u32, alpha0: f32, beta0: f32, team: u8, w: &Weights) -> f32 {
+    let tbl = PosTable::new(&g.b, w);
+    quiesce_t(g, q, alpha0, beta0, team, w, &tbl)
+}
+
+/// `quiesce` with a positional table built by the caller.
+pub fn quiesce_t(
+    g: &mut Game,
+    q: u32,
+    alpha0: f32,
+    beta0: f32,
+    team: u8,
+    w: &Weights,
+    tbl: &PosTable,
+) -> f32 {
     match g.status {
         Status::Finished { winner } => {
             return if winner == team {
@@ -248,12 +282,12 @@ pub fn quiesce(g: &mut Game, q: u32, alpha0: f32, beta0: f32, team: u8, w: &Weig
         Status::Draw => return 0.0,
         Status::Playing => {}
     }
-    let stand = eval(g, team, w);
+    let stand = eval_t(g, team, w, tbl);
     if q == 0 {
         return stand;
     }
     if g.teams[g.turn as usize] != team {
-        return -quiesce(g, q, -beta0, -alpha0, 1 - team, w);
+        return -quiesce_t(g, q, -beta0, -alpha0, 1 - team, w, tbl);
     }
     let mut alpha = if stand > alpha0 { stand } else { alpha0 };
     if alpha >= beta0 {
@@ -274,7 +308,7 @@ pub fn quiesce(g: &mut Game, q: u32, alpha0: f32, beta0: f32, team: u8, w: &Weig
         let mv = moves.get(i);
         let mut c = g.clone_light();
         c.apply_silent(mv);
-        let v = -quiesce(&mut c, q - 1, -beta0, -alpha, 1 - team, w);
+        let v = -quiesce_t(&mut c, q - 1, -beta0, -alpha, 1 - team, w, tbl);
         if v > best {
             best = v;
         }

@@ -17,8 +17,8 @@
 
 use junqi_core::*;
 
-use crate::eval::{eval, Weights};
-use crate::search::{order_vec, quiesce, QUIESCE_DEPTH, WIN};
+use crate::eval::{eval_t, PosTable, Weights};
+use crate::search::{order_vec, quiesce_t, QUIESCE_DEPTH, WIN};
 
 fn terminal(g: &Game, winner: u8, team: u8) -> f32 {
     if winner == team {
@@ -49,7 +49,14 @@ fn union_moves(live: &[&Game], turn: u8) -> Vec<Mv> {
 ///
 /// `depth` counts plies from this node. Every world in `worlds` shares the same
 /// public history; they differ only in the identities we cannot see.
-fn value(worlds: &[Game], depth: u32, team: u8, w: &Weights, k: usize) -> f32 {
+fn value(
+    worlds: &[Game],
+    depth: u32,
+    team: u8,
+    w: &Weights,
+    tbl: &PosTable,
+    k: usize,
+) -> f32 {
     let n = worlds.len() as f32;
     let mut fixed = 0.0f32;
     let mut live: Vec<&Game> = Vec::with_capacity(worlds.len());
@@ -70,13 +77,14 @@ fn value(worlds: &[Game], depth: u32, team: u8, w: &Weights, k: usize) -> f32 {
         let mut s = fixed;
         for g in &live {
             let mut c = g.clone_light();
-            s += quiesce(
+            s += quiesce_t(
                 &mut c,
                 QUIESCE_DEPTH,
                 f32::NEG_INFINITY,
                 f32::INFINITY,
                 team,
                 w,
+                tbl,
             );
         }
         return s / n;
@@ -93,7 +101,7 @@ fn value(worlds: &[Game], depth: u32, team: u8, w: &Weights, k: usize) -> f32 {
     if cand.is_empty() {
         let mut s = fixed;
         for g in &live {
-            s += eval(g, team, w);
+            s += eval_t(g, team, w, tbl);
         }
         return s / n;
     }
@@ -125,13 +133,13 @@ fn value(worlds: &[Game], depth: u32, team: u8, w: &Weights, k: usize) -> f32 {
         // be renormalised away, or a move that is only legal in one unlikely
         // world would look as good as one legal everywhere.
         let p = children.len() as f32 / n;
-        let v = fixed / n + p * value(&children, depth - 1, team, w, k);
+        let v = fixed / n + p * value(&children, depth - 1, team, w, tbl, k);
         best = if ours { best.max(v) } else { best.min(v) };
     }
     if !best.is_finite() {
         let mut s = fixed;
         for g in &live {
-            s += eval(g, team, w);
+            s += eval_t(g, team, w, tbl);
         }
         return s / n;
     }
@@ -160,15 +168,17 @@ pub fn root_scores(
     }
     let nth = threads.clamp(1, moves.len());
     let mut out = vec![0.0f32; moves.len()];
+    let tbl = PosTable::new(&worlds[0].b, w);
     if nth <= 1 {
         for (i, &mv) in moves.iter().enumerate() {
-            out[i] = root_value(worlds, seat, team, mv, depth, k, w);
+            out[i] = root_value(worlds, seat, team, mv, depth, k, w, &tbl);
         }
         return out;
     }
     let per = moves.len().div_ceil(nth);
     std::thread::scope(|sc| {
         let mut hs = Vec::new();
+        let tbl = &tbl;
         for t in 0..nth {
             let lo = t * per;
             let hi = ((t + 1) * per).min(moves.len());
@@ -180,7 +190,7 @@ pub fn root_scores(
                 sc.spawn(move || {
                     moves[lo..hi]
                         .iter()
-                        .map(|&mv| root_value(worlds, seat, team, mv, depth, k, w))
+                        .map(|&mv| root_value(worlds, seat, team, mv, depth, k, w, tbl))
                         .collect::<Vec<f32>>()
                 }),
             ));
@@ -194,6 +204,7 @@ pub fn root_scores(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn root_value(
     worlds: &[Game],
     seat: u8,
@@ -202,6 +213,7 @@ fn root_value(
     depth: u32,
     k: usize,
     w: &Weights,
+    tbl: &PosTable,
 ) -> f32 {
     let mut children: Vec<Game> = Vec::with_capacity(worlds.len());
     for g in worlds {
@@ -215,7 +227,7 @@ fn root_value(
     if children.is_empty() {
         return f32::NEG_INFINITY;
     }
-    value(&children, depth - 1, team, w, k)
+    value(&children, depth - 1, team, w, tbl, k)
 }
 
 #[cfg(test)]

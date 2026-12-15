@@ -122,10 +122,6 @@ fn worker(cfg: &TrainCfg, first: u32, count: u32, w: &Weights) -> Batch {
         while g.status == Status::Playing && g.ply < cfg.max_ply {
             let seat = g.turn;
             let bi = seat_list.iter().position(|&s| s == seat).unwrap_or(0);
-            let moves = g.moves_for(seat);
-            if moves.is_empty() {
-                break;
-            }
             let mv = match bots[bi].choose(&g, seat) {
                 Some(m) => m,
                 None => break,
@@ -134,13 +130,20 @@ fn worker(cfg: &TrainCfg, first: u32, count: u32, w: &Weights) -> Batch {
             if out.values.len() < cfg.vcap {
                 out.values.push((position_features(&g, team, w), team));
             }
-            if out.decisions.len() < cfg.cap && moves.len() > 1 {
-                let chosen = moves
-                    .iter()
-                    .position(|m| m.from == mv.from && m.to == mv.to)
-                    .unwrap_or(0);
-                out.decisions
-                    .push(decision(&g, seat, &moves, chosen, cfg.cands, &mut pick));
+            // Generate the move list only when it is needed for a recorded
+            // decision; the bot already generated its own copy. Once the cap
+            // is reached this saves a Game clone and a move generation per
+            // ply.
+            if out.decisions.len() < cfg.cap {
+                let moves = g.moves_for(seat);
+                if moves.len() > 1 {
+                    let chosen = moves
+                        .iter()
+                        .position(|m| m.from == mv.from && m.to == mv.to)
+                        .unwrap_or(0);
+                    out.decisions
+                        .push(decision(&g, seat, &moves, chosen, cfg.cands, &mut pick));
+                }
             }
             g.apply(mv);
         }

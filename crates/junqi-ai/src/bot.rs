@@ -5,9 +5,9 @@ use std::sync::Arc;
 use junqi_core::*;
 
 use crate::belief::{features, BeliefModel};
-use crate::eval::{eval, Weights};
+use crate::eval::{eval_t, PosTable, Weights};
 use crate::net::{MovePrior, ValueNet, VALUE_SCALE};
-use crate::search::{public_pools, search, Pools};
+use crate::search::{public_pools, search_t, Pools};
 use crate::setup_prior::SetupPrior;
 
 /// Small penalty for undoing the seat's own previous move. Without it the
@@ -90,6 +90,7 @@ impl Bot for GreedyBot {
             return None;
         }
         let team = g.teams[seat as usize];
+        let tbl = PosTable::new(&g.b, &self.w);
         let mut total = vec![0.0f32; moves.len()];
         for _ in 0..self.samples.max(1) {
             let det = g.determinize(seat, &mut self.rng);
@@ -97,7 +98,7 @@ impl Bot for GreedyBot {
                 let mut c = det.clone_light();
                 c.turn = seat;
                 c.apply_silent(mv);
-                total[i] += eval(&c, team, &self.w) - shuffle_penalty(g, seat, mv);
+                total[i] += eval_t(&c, team, &self.w, &tbl) - shuffle_penalty(g, seat, mv);
             }
         }
         let mut bi = 0;
@@ -323,6 +324,7 @@ fn score_move(
     team: u8,
     mv: Mv,
     w: &Weights,
+    tbl: &PosTable,
     depth: u32,
     quiet: bool,
     pools: &Pools,
@@ -332,15 +334,16 @@ fn score_move(
     c.turn = seat;
     c.apply_silent(mv);
     if depth <= 1 {
-        eval(&c, team, w)
+        eval_t(&c, team, w, tbl)
     } else {
-        search(
+        search_t(
             &mut c,
             depth - 1,
             f32::NEG_INFINITY,
             f32::INFINITY,
             team,
             w,
+            tbl,
             quiet,
             pools,
             lmr,
@@ -349,12 +352,14 @@ fn score_move(
 }
 
 /// Score every root move in one sampled world.
+#[allow(clippy::too_many_arguments)]
 fn score_sample(
     det: &Game,
     seat: u8,
     team: u8,
     moves: &[Mv],
     w: &Weights,
+    tbl: &PosTable,
     depth: u32,
     quiet: bool,
     pools: &Pools,
@@ -362,7 +367,7 @@ fn score_sample(
 ) -> Vec<f32> {
     moves
         .iter()
-        .map(|&mv| score_move(det, seat, team, mv, w, depth, quiet, pools, lmr))
+        .map(|&mv| score_move(det, seat, team, mv, w, tbl, depth, quiet, pools, lmr))
         .collect()
 }
 
@@ -374,12 +379,14 @@ fn score_sample(
 /// when there are fewer samples than cores, and the work queue balances the
 /// uneven cost of different root moves. Results do not depend on the order
 /// the jobs run in; the returned vector is aligned with `dets`.
+#[allow(clippy::too_many_arguments)]
 fn score_samples(
     dets: &[Game],
     seat: u8,
     team: u8,
     moves: &[Mv],
     w: &Weights,
+    tbl: &PosTable,
     depth: u32,
     quiet: bool,
     threads: usize,
@@ -395,7 +402,7 @@ fn score_samples(
     if nth <= 1 || total == 0 {
         return dets
             .iter()
-            .map(|d| score_sample(d, seat, team, moves, w, depth, quiet, pools, lmr))
+            .map(|d| score_sample(d, seat, team, moves, w, tbl, depth, quiet, pools, lmr))
             .collect();
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -418,6 +425,7 @@ fn score_samples(
                         team,
                         moves[m],
                         w,
+                        tbl,
                         depth,
                         quiet,
                         pools,
@@ -650,12 +658,13 @@ impl Bot for PimcBot {
         // an ablation: `pimc<d>s<n>w<k>`.
         if self.root_width > 0 && n > self.root_width {
             let mut score = vec![0.0f32; n];
+            let tbl = PosTable::new(&g.b, &self.w);
             for d in &dets {
                 for (i, &mv) in moves.iter().enumerate() {
                     let mut c = d.clone_light();
                     c.turn = seat;
                     c.apply_silent(mv);
-                    score[i] += eval(&c, team, &self.w);
+                    score[i] += eval_t(&c, team, &self.w, &tbl);
                 }
             }
             let mut idx: Vec<usize> = (0..n).collect();
@@ -690,12 +699,14 @@ impl Bot for PimcBot {
                 self.threads,
             )]
         } else {
+            let tbl = PosTable::new(&g.b, &self.w);
             score_samples(
                 &dets,
                 seat,
                 team,
                 &moves,
                 &self.w,
+                &tbl,
                 depth,
                 quiet,
                 self.threads,

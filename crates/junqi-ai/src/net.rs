@@ -390,7 +390,18 @@ impl MovePrior {
         if n < 2 || chosen >= n {
             return (0.0, false);
         }
-        let mut z = vec![0.0f32; n];
+        // Candidate lists are short (bounded by the decision's `cands`).
+        // Keep the scores on the stack to avoid one allocation per decision
+        // per epoch; fall back to a Vec only for unusually large lists.
+        const STACK_Z: usize = 64;
+        let mut stack_z = [0.0f32; STACK_Z];
+        let mut heap_z;
+        let z: &mut [f32] = if n <= STACK_Z {
+            &mut stack_z[..n]
+        } else {
+            heap_z = vec![0.0f32; n];
+            &mut heap_z[..]
+        };
         let mut maxz = f32::NEG_INFINITY;
         for (j, f) in feats.iter().enumerate() {
             z[j] = self.logit(f);

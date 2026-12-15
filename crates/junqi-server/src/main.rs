@@ -15,6 +15,9 @@ use room::*;
 type Rooms = Arc<Mutex<HashMap<String, Room>>>;
 
 fn main() {
+    // One AI move may use every core. Games in different rooms are separate
+    // requests; this is the same default the CLI uses for interactive play.
+    junqi_ai::set_default_threads(junqi_ai::progress::cores());
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut host = "127.0.0.1".to_string();
     let mut port = 8420u16;
