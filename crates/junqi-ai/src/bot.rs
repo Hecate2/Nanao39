@@ -193,6 +193,10 @@ pub struct PimcBot {
     /// `pimc` and the server `hard`/`master` profiles load
     /// `models/belief-default.txt` when present; without it the prior is off.
     pub model: Option<Arc<BeliefModel>>,
+    /// Optional map-specific belief prior for the four-player board, learned
+    /// from four-player team self-play. Falls back to `model` when absent, so
+    /// older installs with only the two-player file keep working.
+    pub model_four: Option<Arc<BeliefModel>>,
     /// Strength of the learned prior (0 = ignore it; 1.0 is the default).
     pub belief_lr: f32,
     /// Also apply the learned belief prior to hidden *ally* pieces in team
@@ -306,6 +310,7 @@ impl PimcBot {
             deaths: false,
             turns: true,
             model: None,
+            model_four: None,
             belief_lr: 1.0,
             belief_ally: false,
             belief_conf: 0.0,
@@ -476,12 +481,23 @@ fn score_samples(
 }
 
 impl PimcBot {
+    /// Map-specific model: the four-player board uses `model_four` when
+    /// loaded, otherwise either map falls back to the shared `model`.
+    fn active_model(&self, g: &Game) -> Option<&BeliefModel> {
+        let m = if g.b.kind == MapKind::Four {
+            self.model_four.as_deref().or(self.model.as_deref())
+        } else {
+            self.model.as_deref()
+        };
+        m
+    }
+
     /// Build a multiplicative prior over (node, code) from the learned model.
     /// For each hidden enemy node, features describe how that piece behaved;
     /// the model posterior becomes a weight, flattened by `belief_lr` and
     /// blended toward 1.0 so it biases rather than dictates the sample.
     fn prior_table(&self, g: &Game, viewer: u8) -> Option<Vec<f32>> {
-        let model = self.model.as_ref()?;
+        let model = self.active_model(g)?;
         if !model.trained || self.belief_lr <= 0.0 {
             return None;
         }
@@ -520,7 +536,7 @@ impl PimcBot {
     /// could identify the piece now sitting on `mv.to` from public features.
     /// A sharp posterior = the piece is easy to read = high penalty.
     fn conceal_penalty(&self, g: &Game, seat: u8, mv: Mv) -> f32 {
-        let model = match &self.model {
+        let model = match self.active_model(g) {
             Some(m) if m.trained && self.conceal > 0.0 => m,
             _ => return 0.0,
         };

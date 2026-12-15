@@ -25,22 +25,44 @@ fn num<T: std::str::FromStr>(args: &[String], key: &str, default: T) -> T {
     arg(args, key, "").parse().unwrap_or(default)
 }
 
+fn load_model(path: &str) -> Option<Arc<BeliefModel>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    BeliefModel::load(&text).map(Arc::new)
+}
+
 fn belief_model() -> Option<Arc<BeliefModel>> {
     // JUNQI_BELIEF lets a user or an experiment point at another model file
     // without overwriting the default.
     let path = std::env::var("JUNQI_BELIEF").unwrap_or_else(|_| "models/belief-default.txt".into());
-    let text = std::fs::read_to_string(path).ok()?;
-    BeliefModel::load(&text).map(Arc::new)
+    load_model(&path)
+}
+
+/// Four-player model, learned from four-player team self-play. A user override
+/// of `JUNQI_BELIEF` applies to both maps; otherwise a separate file can be
+/// supplied with `JUNQI_BELIEF_FOUR` or the default `models/belief-four.txt`.
+fn belief_model_four() -> Option<Arc<BeliefModel>> {
+    if let Ok(path) = std::env::var("JUNQI_BELIEF_FOUR") {
+        return load_model(&path);
+    }
+    if std::env::var_os("JUNQI_BELIEF").is_some() {
+        return None;
+    }
+    load_model("models/belief-four.txt")
+}
+
+/// Attach the map-specific belief models if present (four-player falls back
+/// to the two-player model inside `PimcBot` when its file is absent).
+fn set_models(b: &mut PimcBot, lr: f32) {
+    b.model = belief_model();
+    b.model_four = belief_model_four();
+    b.belief_lr = lr;
 }
 
 fn model_bot(seed: u64, strength: f32, conf: f32, depth: u32, samples: u32) -> Box<dyn Bot> {
     let w = Weights::default();
     let mut b = PimcBot::new(seed, w, depth, samples);
-    if let Some(m) = belief_model() {
-        b.model = Some(m);
-        b.belief_lr = strength;
-        b.belief_conf = conf;
-    }
+    set_models(&mut b, strength);
+    b.belief_conf = conf;
     Box::new(b)
 }
 
@@ -49,11 +71,8 @@ fn model_bot(seed: u64, strength: f32, conf: f32, depth: u32, samples: u32) -> B
 /// own moved pieces to that same model.
 fn conceal_bot(seed: u64, strength: f32, depth: u32, samples: u32) -> Box<dyn Bot> {
     let mut b = PimcBot::new(seed, Weights::default(), depth, samples);
-    if let Some(m) = belief_model() {
-        b.model = Some(m);
-        b.belief_lr = 0.0; // don't use the model as a sampling prior
-        b.conceal = strength;
-    }
+    set_models(&mut b, 0.0); // don't use the model as a sampling prior
+    b.conceal = strength;
     Box::new(b)
 }
 
@@ -76,10 +95,7 @@ fn with_nets(mut b: PimcBot) -> PimcBot {
 
 fn model_guard_bot(seed: u64, guard: f32) -> Box<dyn Bot> {
     let mut b = PimcBot::new(seed, Weights::default(), 2, 4);
-    if let Some(m) = belief_model() {
-        b.model = Some(m);
-        b.belief_lr = 1.0;
-    }
+    set_models(&mut b, 1.0);
     b.belief_guard = guard;
     Box::new(b)
 }
@@ -104,10 +120,7 @@ fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
             b.depth_four = 3;
             b.samples_four = 4;
             b.belief_guard = DEFAULT_BELIEF_GUARD;
-            if let Some(m) = belief_model() {
-                b.model = Some(m);
-                b.belief_lr = 1.0;
-            }
+            set_models(&mut b, 1.0);
             Box::new(b)
         }
         // Information-set search (one decision per belief set, see isset.rs).
@@ -272,11 +285,8 @@ fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
         "pimc2b" => model_bot(seed, 1.0, 0.0, 2, 4),
         "pimc2ba" => {
             let mut b = PimcBot::new(seed, w, 2, 4);
-            if let Some(m) = belief_model() {
-                b.model = Some(m);
-                b.belief_lr = 1.0;
-                b.belief_ally = true;
-            }
+            set_models(&mut b, 1.0);
+            b.belief_ally = true;
             Box::new(b)
         }
         "pimc2g1" => {
