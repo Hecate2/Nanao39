@@ -30,6 +30,9 @@
 ```bash
 cargo build --release
 
+# 可选：限制每步 AI 使用的线程数（默认用全部核心；训练自对弈会自动用满核心）
+# JUNQI_THREADS=8 ./target/release/junqi-server --port 8420 --web web
+
 # 服务器 + 图形界面（默认 http://127.0.0.1:8420）
 ./target/release/junqi-server --port 8420 --web web
 

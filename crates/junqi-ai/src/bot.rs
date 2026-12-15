@@ -398,7 +398,12 @@ fn score_samples(
     }
     let nm = moves.len();
     let total = dets.len() * nm;
-    let nth = threads.clamp(1, total.max(1));
+    // One thread per sampled world is the baseline concurrency. Spawning more
+    // threads than samples only helps balance work inside a world, and for
+    // short decisions the extra thread start-up costs more than it saves (and
+    // on hybrid or busy CPUs it oversubscribes). The dynamic queue below still
+    // balances the root moves within each thread count.
+    let nth = threads.clamp(1, dets.len().max(1));
     if nth <= 1 || total == 0 {
         return dets
             .iter()
