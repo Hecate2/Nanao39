@@ -155,28 +155,35 @@ pub fn learn_belief_to(
     while game < cfg.games {
         let end = (game as usize + chunk).min(cfg.games as usize) as u32;
         let count = (end - game) as usize;
+        // Dynamic queue: game lengths vary, so static slices would leave
+        // threads idle while one finishes a long game.
+        let next = std::sync::atomic::AtomicU32::new(game);
         let part: Vec<(u32, Vec<Sample>)> = std::thread::scope(|sc| {
             let workers = threads.min(count).max(1);
-            let per = count.div_ceil(workers);
+            let next = &next;
             let mut hs = Vec::new();
-            for t in 0..workers {
-                let lo = game + (t * per) as u32;
-                let hi = (game + ((t + 1) * per) as u32).min(end);
-                if lo >= hi {
-                    continue;
-                }
+            for _ in 0..workers {
                 let board = board.clone();
                 let w = w.clone();
                 hs.push(sc.spawn(move || {
-                    (lo..hi)
-                        .map(|gi| (gi, selfplay_one(cfg, &board, seats, &w, gi)))
-                        .collect::<Vec<_>>()
+                    let mut local = Vec::new();
+                    loop {
+                        let gi = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if gi >= end {
+                            break;
+                        }
+                        local.push((gi, selfplay_one(cfg, &board, seats, &w, gi)));
+                    }
+                    local
                 }));
             }
             let mut out = Vec::with_capacity(count);
             for h in hs {
                 out.extend(h.join().expect("learn worker"));
             }
+            // Restore game order so the sample sequence is identical to a
+            // serial run.
+            out.sort_by_key(|(gi, _)| *gi);
             out
         });
         for (gi, samples) in part {

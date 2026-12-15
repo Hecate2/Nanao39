@@ -362,6 +362,8 @@ pub fn terms_t(g: &Game, team: u8, w: &Weights, tbl: &PosTable) -> Terms {
     let mut risk_total = 0.0f32;
     if !dyn_cnt && near.is_none() {
         // Common case (the default weights): only material and position.
+        let mat = &w.mat;
+        let center = w.center;
         for i in 0..b.n {
             let c = code[i];
             if c == EMPTY {
@@ -369,10 +371,11 @@ pub fn terms_t(g: &Game, team: u8, w: &Weights, tbl: &PosTable) -> Terms {
             }
             let p = owner[i];
             let mine_team = teams[p as usize];
-            let sign = if mine_team == team { 1.0 } else { -1.0 };
             let h = b.home[i];
             let mut pos = 0.0f32;
-            if c != MINE && c != FLAG {
+            // Codes above MINE are the mobile pieces; only they get the
+            // advance/rail/camp terms (the same test as != MINE && != FLAG).
+            if c > MINE {
                 pos += if h < 0 || h == p as i8 {
                     tbl.own[i]
                 } else if teams[h as usize] == mine_team {
@@ -382,10 +385,16 @@ pub fn terms_t(g: &Game, team: u8, w: &Weights, tbl: &PosTable) -> Terms {
                 };
             }
             if h < 0 {
-                pos += w.center;
+                pos += center;
             }
-            material += sign * w.mat[c as usize];
-            position += sign * pos;
+            let m = mat[c as usize];
+            if mine_team == team {
+                material += m;
+                position += pos;
+            } else {
+                material -= m;
+                position -= pos;
+            }
         }
     } else {
         for i in 0..b.n {
@@ -400,7 +409,7 @@ pub fn terms_t(g: &Game, team: u8, w: &Weights, tbl: &PosTable) -> Terms {
             let mut pos = 0.0f32;
             let mut risk = 0.0f32;
             let h = b.home[i];
-            if c != MINE && c != FLAG {
+            if c > MINE {
                 pos += if h < 0 || h == p as i8 {
                     tbl.own[i]
                 } else if teams[h as usize] == mine_team {
@@ -463,7 +472,10 @@ pub fn terms_t(g: &Game, team: u8, w: &Weights, tbl: &PosTable) -> Terms {
     // How well the flag is screened. One pass over the board, not one per seat:
     // the old loop walked every node four times and was a large share of `eval`.
     if w.hq_guard != 0.0 || w.flag_danger != 0.0 {
-        for i in 0..b.n {
+        // Flags never leave a headquarters (and `hqs` is in ascending node
+        // order, the same order a full board scan would visit them in).
+        for &node in &b.hqs {
+            let i = node as usize;
             if g.code[i] != FLAG {
                 continue;
             }
@@ -500,7 +512,8 @@ pub fn terms_t(g: &Game, team: u8, w: &Weights, tbl: &PosTable) -> Terms {
     // moves. The search is too shallow to see a raid forming, and the static
     // position term rewards advancing without knowing *where* the flags are.
     if w.race > 0.0 {
-        for i in 0..b.n {
+        for &node in &b.hqs {
+            let i = node as usize;
             if g.code[i] != FLAG || g.owner[i] == NOBODY {
                 continue;
             }

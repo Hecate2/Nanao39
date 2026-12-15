@@ -364,6 +364,18 @@ impl Game {
     /// the search calls this at every node.
     pub fn gen_into(&self, out: &mut MoveList) {
         out.clear();
+        self.gen_inner(out, false);
+    }
+
+    /// Fill `out` with only the legal capturing moves, in the same order as
+    /// `gen_into` followed by `retain_captures`. Quiescence search only needs
+    /// captures, and most nodes have none.
+    pub fn gen_captures_into(&self, out: &mut MoveList) {
+        out.clear();
+        self.gen_inner(out, true);
+    }
+
+    fn gen_inner(&self, out: &mut MoveList, captures_only: bool) {
         let p = self.turn;
         for i in 0..self.b.n {
             if self.owner[i] != p {
@@ -378,6 +390,9 @@ impl Game {
                 let t = t as usize;
                 if self.can_land(p, t) {
                     seen.set(t);
+                    if captures_only && self.code[t] == EMPTY {
+                        continue;
+                    }
                     if !out.push(Mv::new(i as u32, t as u32)) {
                         return;
                     }
@@ -408,7 +423,7 @@ impl Game {
                             seen_walk.set(nb);
                             if !seen.get(nb) {
                                 seen.set(nb);
-                                if !out.push(Mv::new(i as u32, nb as u32)) {
+                                if !captures_only && !out.push(Mv::new(i as u32, nb as u32)) {
                                     return;
                                 }
                             }
@@ -431,7 +446,7 @@ impl Game {
                         if self.code[t] == EMPTY {
                             if !seen.get(t) {
                                 seen.set(t);
-                                if !out.push(Mv::new(i as u32, t as u32)) {
+                                if !captures_only && !out.push(Mv::new(i as u32, t as u32)) {
                                     return;
                                 }
                             }
@@ -453,7 +468,7 @@ impl Game {
                         if self.code[t] == EMPTY {
                             if !seen.get(t) {
                                 seen.set(t);
-                                if !out.push(Mv::new(i as u32, t as u32)) {
+                                if !captures_only && !out.push(Mv::new(i as u32, t as u32)) {
                                     return;
                                 }
                             }

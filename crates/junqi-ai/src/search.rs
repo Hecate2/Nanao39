@@ -294,8 +294,7 @@ pub fn quiesce_t(
         return stand;
     }
     let mut moves = MoveList::new();
-    g.gen_into(&mut moves);
-    moves.retain_captures(g);
+    g.gen_captures_into(&mut moves);
     if moves.is_empty() {
         return stand;
     }
