@@ -8,6 +8,8 @@ const PRESETS = {
 };
 const SEAT_COLOR = ["#1d4ed8", "#dc2626", "#0891b2", "#ea580c"];
 const SEAT_NAME = ["北", "东", "南", "西"];
+// Quarter turns (clockwise) that bring each four-country camp to the bottom.
+const VIEW_TURN = [2, 1, 0, 3];
 const PIECE_SET = [1, 2,2,2, 3,3, 4,4,4, 5,5,5, 6,6,6, 7,7, 8,8, 9,9, 10,10, 11, 12];
 
 const S = {
@@ -60,6 +62,32 @@ function buildGeom(board) {
   return { U, X, Y, info, W: (maxX - minX) * U + pad * 2, H: (maxY - minY) * U + pad * 2 };
 }
 
+// The two-country map only has seats 0 and 2, with seat 2 already at the bottom.
+function viewTurn(map, seat) {
+  return map === "two" ? (seat === 0 ? 2 : 0) : (VIEW_TURN[seat] || 0);
+}
+
+// Rotate the drawn board so the viewer's camp is always at the bottom. Node
+// ids are unchanged, so clicks, setup, moves and AI advice still use engine ids.
+function viewGeometry() {
+  const g = S.geom;
+  const turn = viewTurn(S.board.map, S.viewer);
+  const cx = g.W / 2, cy = g.H / 2;
+  const X = {}, Y = {};
+  for (const n of S.board.nodes) {
+    const dx = g.X[n.id] - cx, dy = g.Y[n.id] - cy;
+    if (turn === 1) { X[n.id] = cx - dy; Y[n.id] = cy + dx; }
+    else if (turn === 2) { X[n.id] = cx - dx; Y[n.id] = cy - dy; }
+    else if (turn === 3) { X[n.id] = cx + dy; Y[n.id] = cy - dx; }
+    else { X[n.id] = g.X[n.id]; Y[n.id] = g.Y[n.id]; }
+  }
+  return { X, Y, W: turn % 2 ? g.H : g.W, H: turn % 2 ? g.W : g.H };
+}
+
+function seatName(seat) {
+  return SEAT_NAME[(seat + viewTurn(S.board.map, S.viewer)) % 4];
+}
+
 function pieceLabel(code) {
   if (code >= 1 && code <= 12) return S.names[code - 1] || "?";
   return "?";
@@ -78,7 +106,7 @@ function labelSize(text) {
 function drawBoard() {
   const b = S.board;
   if (!b) return;
-  const g = S.geom;
+  const g = viewGeometry();
   const st = S.state;
   const pieces = {};
   if (st && st.nodes) for (const n of st.nodes) pieces[n.id] = n;
@@ -180,12 +208,12 @@ function render() {
   drawBoard();
   const seats = st.seats;
   const me = seats[S.viewer] || seats[0];
-  $("roomInfo").textContent = S.room ? `房间 ${S.room} · 你执 ${SEAT_NAME[S.seat]}` : "";
+  $("roomInfo").textContent = S.room ? `房间 ${S.room} · 你执 ${seatName(S.seat)}` : "";
 
   if (st.phase === "setup") {
     $("phaseTitle").textContent = "布阵阶段";
     $("status").innerHTML = `座位：` + seats.filter(s => s.exists).map(s =>
-      `${SEAT_NAME[s.seat]} <b>${escapeXml(s.name)}</b>${s.ready ? " ✅" : " …"}`).join(" · ");
+      `${seatName(s.seat)} <b>${escapeXml(s.name)}</b>${s.ready ? " ✅" : " …"}`).join(" · ");
     const acts = $("actions");
     acts.innerHTML = "";
     addBtn(acts, "随机布阵", () => { S.setup = randomLayout(S.seat); render(); });
@@ -216,16 +244,16 @@ function render() {
   const turn = st.turn;
   const myTurn = turn === S.viewer;
   $("phaseTitle").textContent =
-    st.phase === "playing" ? (myTurn ? "轮到你" : `轮到 ${SEAT_NAME[turn]}（${escapeXml(seats[turn].name)}）`)
+    st.phase === "playing" ? (myTurn ? "轮到你" : `轮到 ${seatName(turn)}（${escapeXml(seats[turn].name)}）`)
       : st.phase === "over" ? "对局结束" : "和棋";
 
   let status = "";
   if (st.phase === "playing") {
-    status = `当前行棋：<b>${SEAT_NAME[turn]}</b> ${escapeXml(seats[turn].name)}<br>`;
+    status = `当前行棋：<b>${seatName(turn)}</b> ${escapeXml(seats[turn].name)}<br>`;
     status += seats.filter(s => s.exists)
-      .map(s => `${SEAT_NAME[s.seat]} ${s.alive ? "在" : "<span style='color:#b91c1c'>阵亡</span>"}`).join(" · ");
+      .map(s => `${seatName(s.seat)} ${s.alive ? "在" : "<span style='color:#b91c1c'>阵亡</span>"}`).join(" · ");
   } else if (st.winner !== null && st.winner !== undefined) {
-    const winners = seats.filter(s => s.exists && teamOf(s.seat) === st.winner).map(s => SEAT_NAME[s.seat] + s.name);
+    const winners = seats.filter(s => s.exists && teamOf(s.seat) === st.winner).map(s => seatName(s.seat) + s.name);
     status = `<b>第 ${st.winner + 1} 方获胜</b>（${winners.join("、")}）`;
   } else {
     status = "和棋（长时间无吃子）";
@@ -254,7 +282,7 @@ function render() {
   addBtn(acts, "刷新", () => refresh());
 
   const logs = (st.events || []).map(e => {
-    const who = `${SEAT_NAME[e.p]}${escapeXml(seats[e.p] ? seats[e.p].name : "")}`;
+    const who = `${seatName(e.p)}${escapeXml(seats[e.p] ? seats[e.p].name : "")}`;
     const res = { move: "移动", win: "吃掉对手", lose: "被吃", both: "兑子", flag: "扛旗获胜" }[e.r] || e.r;
     return `<li>${who}：${e.f} → ${e.t} <span class="dim">${res}</span></li>`;
   });
@@ -576,7 +604,7 @@ $("btnAdvice").onclick = async () => {
     S.advice = a;
     const why = (a.reasons || []).map(r => `<div>· ${r}</div>`).join("");
     $("advice").innerHTML =
-      `建议 <b>${SEAT_NAME[st.turn]}</b>：<b>${a.from} → ${a.to}</b>（${a.ms} ms）` +
+      `建议 <b>${seatName(st.turn)}</b>：<b>${a.from} → ${a.to}</b>（${a.ms} ms）` +
       (why ? `<div class="why">${why}</div>` : "");
     render();
   } catch (e) {
