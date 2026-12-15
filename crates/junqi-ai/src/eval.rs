@@ -35,6 +35,11 @@ pub struct Weights {
     /// it is already adjacent, while more than 80% of games end by flag
     /// capture, so this is the one strategic feature the search cannot see.
     pub race: f32,
+    /// Double-engineer (双工兵/双飞) threat: for each flag, when at least two
+    /// enemy engineers can reach it within three moves, the flag is in danger
+    /// because one engineer can clear a mine and the second can fly in before
+    /// the defender gets two answers. 0 disables it.
+    pub double_eng: f32,
 }
 
 impl Default for Weights {
@@ -55,13 +60,14 @@ impl Default for Weights {
             cic_safe: 0.0,
             mine_lock: 0.0,
             race: 0.0,
+            double_eng: 0.0,
         }
     }
 }
 
 impl Weights {
     /// Named knobs, kept for weight-inspection tooling.
-    pub const KNOBS: usize = 20;
+    pub const KNOBS: usize = 21;
 
     pub fn knob(&self, i: usize) -> f32 {
         match i {
@@ -84,7 +90,8 @@ impl Weights {
             16 => self.eng,
             17 => self.bomb_big,
             18 => self.cic_safe,
-            _ => self.mine_lock,
+            19 => self.mine_lock,
+            _ => self.double_eng,
         }
     }
 
@@ -110,7 +117,8 @@ impl Weights {
             16 => self.eng = v,
             17 => self.bomb_big = v,
             18 => self.cic_safe = v,
-            _ => self.mine_lock = v,
+            19 => self.mine_lock = v,
+            _ => self.double_eng = v,
         }
     }
 }
@@ -249,11 +257,14 @@ pub struct Terms {
     pub risk: f32,
     /// Flag safety: guards and enemy pressure.
     pub flag: f32,
+    /// Hand-coordinated team tactics (four-player map). Zero on two-player
+    /// boards because no weight enables it there by default.
+    pub coop: f32,
 }
 
 impl Terms {
     pub fn total(&self) -> f32 {
-        self.material + self.position + self.risk + self.flag
+        self.material + self.position + self.risk + self.flag + self.coop
     }
 }
 
@@ -544,6 +555,67 @@ pub fn terms_t(g: &Game, team: u8, w: &Weights, tbl: &PosTable) -> Terms {
             }
         }
     }
+    // Double-engineer threat (双工兵/双飞): two or more enemy engineers within
+    // three moves of a flag are worth more than the sum of their 30-point
+    // material once a mine screen is present -- one clears a mine, the second
+    // flies in, and the defender cannot answer both in time. The sign is
+    // always from the evaluated team's point of view, so the term is
+    // zero-sum and works for both attacking and defensive coordination.
+    if w.double_eng != 0.0 {
+        let mut press = 0.0f32;
+        for &f in &b.hqs {
+            let fi = f as usize;
+            if code[fi] != FLAG {
+                continue;
+            }
+            let fp = owner[fi];
+            if fp == NOBODY {
+                continue;
+            }
+            let ft = teams[fp as usize];
+            let ord = b.hq_of[fi];
+            if ord < 0 {
+                continue;
+            }
+            let dist = &b.hq_dist[ord as usize];
+            let mut guards = 0u32;
+            for &nb in &b.road[fi] {
+                let ni = nb as usize;
+                if owner[ni] == fp && code[ni] == MINE {
+                    guards += 1;
+                }
+            }
+            let mut engs = 0u32;
+            let mut prox = 0.0f32;
+            for &j in &b.hq_zone[ord as usize] {
+                let ji = j as usize;
+                if code[ji] != ENG {
+                    continue;
+                }
+                let o = owner[ji];
+                if o == NOBODY || teams[o as usize] == ft {
+                    continue;
+                }
+                let d = dist[ji];
+                if d <= 3 {
+                    engs += 1;
+                    prox += 4.0 - d as f32;
+                }
+            }
+            if engs >= 2 {
+                // Without a mine screen any piece can already take the flag;
+                // the extra engineer pair matters most while mines remain.
+                let scale = if guards > 0 { 1.0 } else { 0.35 };
+                let threat = prox * (engs - 1) as f32 * scale;
+                if ft == team {
+                    press -= threat;
+                } else {
+                    press += threat;
+                }
+            }
+        }
+        out.coop = w.double_eng * press;
+    }
     out
 }
 
@@ -570,6 +642,42 @@ mod tests {
         let b2 = eval(&g, 1, &w);
         assert!((a + b2).abs() < 1.0, "{} {}", a, b2);
         assert!(a.abs() < 500.0, "roughly balanced start: {}", a);
+    }
+
+    #[test]
+    fn double_engineer_threat_needs_two_engineers_and_is_zero_sum() {
+        let b = Arc::new(Board::new(MapKind::Four));
+        let mut g = Game::with_seats(b, Visibility::All, [true; 4]);
+        let flag_node = g.b.hq[1][0];
+        g.force_place(1, flag_node, FLAG);
+        let guard = g.b.road[flag_node as usize]
+            .iter()
+            .copied()
+            .find(|&n| g.code[n as usize] == EMPTY)
+            .expect("a road neighbour for the mine");
+        g.force_place(1, guard, MINE);
+        let ord = g.b.hq_of[flag_node as usize] as usize;
+        let cand: Vec<u32> = g.b.hq_zone[ord]
+            .iter()
+            .copied()
+            .filter(|&n| {
+                n != flag_node && n != guard && g.code[n as usize] == EMPTY
+            })
+            .take(2)
+            .collect();
+        assert_eq!(cand.len(), 2, "zone needs two free nodes");
+        let w = Weights {
+            double_eng: 10.0,
+            ..Weights::default()
+        };
+        g.force_place(0, cand[0], ENG);
+        assert_eq!(terms(&g, 0, &w).coop, 0.0, "one engineer is not a double threat");
+        g.force_place(0, cand[1], ENG);
+        let a = terms(&g, 0, &w);
+        let d = terms(&g, 1, &w);
+        assert!(a.coop > 0.0, "attackers see the double-engineer threat: {}", a.coop);
+        assert!((a.coop + d.coop).abs() < 1e-3);
+        assert_eq!(terms(&g, 0, &Weights::default()).coop, 0.0);
     }
 
     #[test]

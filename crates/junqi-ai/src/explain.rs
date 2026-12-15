@@ -100,6 +100,7 @@ pub fn explain(
         out.delta.position += after.position - before.position;
         out.delta.risk += after.risk - before.risk;
         out.delta.flag += after.flag - before.flag;
+        out.delta.coop += after.coop - before.coop;
         match c.status {
             Status::Finished { winner } if winner == team => {
                 out.wins += 1;
@@ -183,6 +184,7 @@ impl Explain {
             ("位置", d.position / n as f32),
             ("被威胁", d.risk / n as f32),
             ("军旗", d.flag / n as f32),
+            ("配合", d.coop / n as f32),
         ];
         parts.sort_by(|a, b| b.1.abs().partial_cmp(&a.1.abs()).unwrap());
         for (name, val) in parts.iter().take(2) {

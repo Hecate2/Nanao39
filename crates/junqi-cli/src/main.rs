@@ -100,6 +100,31 @@ fn model_guard_bot(seed: u64, guard: f32) -> Box<dyn Bot> {
     Box::new(b)
 }
 
+fn canonical_team_bot(seed: u64, w: Weights) -> Box<dyn Bot> {
+    let mut b = PimcBot::new(seed, w, 3, 8);
+    b.depth_four = 3;
+    b.samples_four = 4;
+    b.belief_guard = DEFAULT_BELIEF_GUARD;
+    set_models(&mut b, 1.0);
+    Box::new(b)
+}
+
+fn model_guard_double_eng_bot(seed: u64, guard: f32, double_eng: f32) -> Box<dyn Bot> {
+    let mut b = PimcBot::new(seed, Weights::default(), 2, 4);
+    set_models(&mut b, 1.0);
+    b.belief_guard = guard;
+    b.w.double_eng = double_eng;
+    Box::new(b)
+}
+
+fn model_guard_ally_turns_bot(seed: u64, guard: f32) -> Box<dyn Bot> {
+    let mut b = PimcBot::new(seed, Weights::default(), 2, 4);
+    set_models(&mut b, 1.0);
+    b.belief_guard = guard;
+    b.ally_turns = true;
+    Box::new(b)
+}
+
 fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
     let w = Weights::default();
     match kind {
@@ -308,6 +333,13 @@ fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
             let g: f32 = k[7..].parse().unwrap_or(128.0);
             model_guard_bot(seed, g)
         }
+        k if k.strip_prefix("pimc2bg128d").map(|x| {
+            !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit())
+        }).unwrap_or(false) => {
+            let f: f32 = k[11..].parse().unwrap_or(0.0);
+            model_guard_double_eng_bot(seed, 128.0, f)
+        }
+        "pimc2bg128at" => model_guard_ally_turns_bot(seed, 128.0),
         "pimc2b05" => model_bot(seed, 0.5, 0.0, 2, 4),
         "pimc2b2" => model_bot(seed, 2.0, 0.0, 2, 4),
         "pimc2bc" => model_bot(seed, 0.8, 0.35, 2, 4), // confidence-gated
@@ -316,6 +348,13 @@ fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
             let mut b = PimcBot::new(seed, w, 2, 4);
             b.turns = false;
             Box::new(b)
+        }
+        k if k.strip_prefix("pimc3td").map(|x| {
+            !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit())
+        }).unwrap_or(false) => {
+            let mut w = Weights::default();
+            w.double_eng = k[7..].parse().unwrap_or(0.0);
+            canonical_team_bot(seed, w)
         }
         "pimc3h" => {
             let mut b = PimcBot::new(seed, w, 3, 2);

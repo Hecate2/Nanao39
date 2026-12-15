@@ -204,6 +204,13 @@ pub struct PimcBot {
     /// trajectory model can read them; this lets the search coordinate with
     /// what the teammate is likely doing (CTDE-style shared belief).
     pub belief_ally: bool,
+    /// Apply the public railway-turn read to hidden ally pieces as well
+    /// (`prepare_beliefs_ext`). Off by default: even though the read is sound
+    /// (public moves prove an ally rail-turner is an engineer), letting the
+    /// search rely on that knowledge measured 0.44 over 300 paired team games
+    /// -- the partner does not share this seat's plan, so extra confidence in
+    /// coordination is harmful. Kept as an ablation (`pimc2bg128at`).
+    pub ally_turns: bool,
     /// Only apply the prior when the model's top probability exceeds this.
     /// Filters out weak/noisy predictions, keeping strong reads (a railway
     /// turn, an unmoved back-line piece) that experts actually rely on.
@@ -313,6 +320,7 @@ impl PimcBot {
             model_four: None,
             belief_lr: 1.0,
             belief_ally: false,
+            ally_turns: false,
             belief_conf: 0.0,
             belief_guard: 1.0,
             setup_prior: None,
@@ -674,7 +682,13 @@ impl Bot for PimcBot {
         // The prior table and the belief constraints depend only on the
         // position, so build them once instead of once per sample.
         let prior = self.combined_prior(g, seat);
-        let belief = g.prepare_beliefs(seat, self.bounds, self.deaths, self.turns);
+        let belief = g.prepare_beliefs_ext(
+            seat,
+            self.bounds,
+            self.deaths,
+            self.turns,
+            self.ally_turns,
+        );
         let mut dets: Vec<Game> = Vec::with_capacity(samples as usize);
         for _ in 0..samples {
             dets.push(g.determinize_with_cache(

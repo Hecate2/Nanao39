@@ -900,7 +900,7 @@ impl Game {
     /// Enemy pieces that are provably engineers because they once made a
     /// railway turn (which only an engineer can). Like rank bounds, the flag
     /// follows the piece across later moves and is dropped when it dies.
-    fn engineer_flags(&self, viewer: u8, bounds: bool) -> [bool; MAX_NODES] {
+    fn engineer_flags(&self, viewer: u8, bounds: bool, ally_turns: bool) -> [bool; MAX_NODES] {
         let mut eng = [false; MAX_NODES];
         if !bounds {
             return eng;
@@ -913,8 +913,11 @@ impl Game {
             let def_eng = eng[to];
             eng[from] = false;
             eng[to] = false;
-            if self.teams[h.player as usize] == my_team {
+            if h.player == viewer {
                 continue; // our own piece, we know it already
+            }
+            if !ally_turns && self.teams[h.player as usize] == my_team {
+                continue; // historical: no inferences about the ally
             }
             // Beating a known mine is only possible for an engineer. This is
             // another hard read, like a railway turn. In dark mode an ally's
@@ -1128,8 +1131,24 @@ impl Game {
         deaths: bool,
         turns: bool,
     ) -> BeliefCache {
+        self.prepare_beliefs_ext(viewer, bounds, deaths, turns, false)
+    }
+
+    /// Like `prepare_beliefs`, but optionally applies the public railway-turn
+    /// read to hidden *ally* pieces too. In a team game the partner's moves
+    /// are public: an ally piece that turned between railway lines is provably
+    /// an engineer, and knowing that lets the search coordinate double-engineer
+    /// (双工兵/双飞) attacks and defenses with the actual teammate pieces.
+    pub fn prepare_beliefs_ext(
+        &self,
+        viewer: u8,
+        bounds: bool,
+        deaths: bool,
+        turns: bool,
+        ally_turns: bool,
+    ) -> BeliefCache {
         let (lo, no_mine, no_bomb) = self.beliefs(viewer, bounds);
-        let eng_flag = self.engineer_flags(viewer, bounds && turns);
+        let eng_flag = self.engineer_flags(viewer, bounds && turns, ally_turns);
         // A piece that arrived at a point by moving cannot be a mine or the
         // flag: both never move. This uses the move log as a free belief
         // update and makes the sampled positions much more realistic.
@@ -2189,6 +2208,28 @@ mod tests {
         g.force_place(3, g.b.node(3, 6, 1), FLAG);
         // Keep the sampler from needing a full setup: just check the hint
         // bookkeeping above. Full sampling is covered by the two-player test.
+    }
+
+    #[test]
+    fn ally_railway_turns_reveal_engineers_only_when_enabled() {
+        let mut g = game_with(MapKind::Four, Visibility::Dark, [true; 4]);
+        let from = g.b.node(0, 1, 3);
+        let to = 120u32;
+        assert!(g.b.is_engineer_only_move(from, to));
+        g.history.push(Hist {
+            player: 2, // ally of seat 0
+            from,
+            to,
+            att: PLT, // must not matter: geometry alone proves engineer
+            def: EMPTY,
+            def_owner: NOBODY,
+            fight: Fight::Moved,
+        });
+        assert!(!g.engineer_flags(0, true, false)[to as usize]);
+        assert!(g.engineer_flags(0, true, true)[to as usize]);
+        // The viewer's own pieces are known already and never need a flag.
+        g.history[0].player = 0;
+        assert!(!g.engineer_flags(0, true, true)[to as usize]);
     }
 
     #[test]
