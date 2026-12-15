@@ -1383,7 +1383,8 @@ cargo build --release && cargo test --release   # 75 项测试（52 核心 + 23 
    平衡采样/硬约束实验未稳定获益，任何新方案都要测多族系强度与耗时。
 3. **风险敏感聚合**：`Mean` 可被单样本终局值主导（当前 18 例极值主导）。
    可尝试用校准后的分位数/CVaR 或学习到的均值+最小值/先验组合替代固定
-   聚合；历史上静态 `Optimistic`/投票/排名都未胜出，所以只接受数据驱动、
+   聚合；历史上静态 `Optimistic`/投票/排名都未胜出，且简单的终局分对称
+   截断已实测明显更差（见下节），所以只接受数据驱动、保留终局优先级、
    多族系、留出集验证的版本。
 4. **四人行动经济/联合训练**：显著案例里 49 个伴随 1v2/少打多，而手工
    静态合作项此前均饱和或负收益；更合理的是把队友策略纳入联合训练/
@@ -1392,12 +1393,32 @@ cargo build --release && cargo test --release   # 75 项测试（52 核心 + 23 
    哪些“隐藏信息灾难”在更深真值搜索下仍是错误决策，哪些只是 1 层评估
    的短视；再决定是否把改进入训。
 
-### 5. 复现命令
+### 5. 负结果：截断采样终局分（`ClippedMean`，默认关闭）
+
+针对“单样本终局分主导均值”的证据，增加 `Decide::ClippedMean(cap)`（CLI
+消融别名 `pimc4c<cap>`，规范默认仍为 `Mean`）：先把每个样本分 clamp 到
+`±cap` 再对样本求和，其余设置与规范四国 bot 完全相同。四国暗棋成对测试，
+种子 101/303 各 8 局 × 双向换边（每档 32 局，变体视角）：
+
+| cap | 变体 W-D-L | 得分 |
+| --- | --- | --- |
+| 1000 | 4-9-19 | 0.266 |
+| 2000 | 6-6-20 | 0.281 |
+| 4000 | 7-5-20 | 0.297 |
+
+三档都明显差于规范均值，耗时无显著差别。结论：搜索里的终局 `±1e6` 是
+优先级信号而不是可裁掉的噪声；压低它会让 bot 不再足够重视真实的立即扛旗
+胜负。隐藏信息导致的过度自信不能用固定截断修，必须从信念/采样校准或
+保留终局优先级的训练目标入手。消融代码保留用于复现，默认关闭。
+
+### 6. 复现命令
 
 ```bash
-cargo build --release && cargo test --release   # 82 项测试（52 核心 + 30 AI）
+cargo build --release && cargo test --release   # 83 项测试（52 核心 + 31 AI）
 ./target/release/junqi-cli review --games 1 --seed 101
 ./target/release/junqi-cli audit --games 6 --seed 101
 ./target/release/junqi-cli audit --games 1 --seed 573 --only-ply 73 --moves 6
 ./target/release/junqi-cli audit --games 1 --seed 101 --true-depth 2 --regret 100
+./target/release/junqi-cli team --a pimc4c2000 --b pimc --games 8 --seed 101 --vis dark
+./target/release/junqi-cli team --a pimc --b pimc4c2000 --games 8 --seed 101 --vis dark
 ```

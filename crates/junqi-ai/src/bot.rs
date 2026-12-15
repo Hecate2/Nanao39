@@ -144,6 +144,26 @@ pub enum Decide {
     /// sample count from 4 to 16 *loses* 0.41 (240 paired games, more draws
     /// and longer games), which is the signature of that bias.
     Optimistic(u32),
+    /// Average sample scores after clamping each sample to `[-cap, cap]`
+    /// evaluation points. A single sampled world's terminal `±1e6` score
+    /// otherwise dominates all other worlds (post-game audit exposed this as
+    /// "sample outlier" decisions). Default off: measured in four-player dark
+    /// team play, caps 1000/2000/4000 scored 0.27/0.28/0.30 against the
+    /// canonical mean (32 games each).
+    ClippedMean(u32),
+}
+
+impl Decide {
+    /// Score used in the per-move sample sum. Only `ClippedMean` changes it.
+    fn sample_score(self, score: f32) -> f32 {
+        match self {
+            Decide::ClippedMean(cap) => {
+                let c = cap as f32;
+                score.clamp(-c, c)
+            }
+            _ => score,
+        }
+    }
 }
 
 /// Threads a new `PimcBot` starts with. One game on a many-core machine sets
@@ -834,7 +854,7 @@ impl Bot for PimcBot {
         let mut order: Vec<usize> = (0..n).collect();
         for scores in &all {
             for i in 0..n {
-                total[i] += scores[i];
+                total[i] += decide.sample_score(scores[i]);
             }
             if matches!(decide, Decide::Vote | Decide::Rank) {
                 order.sort_by(|&a, &b| {
@@ -870,7 +890,11 @@ impl Bot for PimcBot {
         let prior_w = self.prior_w;
         let value_w = self.value_w;
         let mut vterm = vec![0.0f32; n];
-        if value_w != 0.0 && matches!(decide, Decide::Mean | Decide::Optimistic(_)) {
+        let averages = matches!(
+            decide,
+            Decide::Mean | Decide::Optimistic(_) | Decide::ClippedMean(_)
+        );
+        if value_w != 0.0 && averages {
             if let Some(vn) = &self.value {
                 if vn.trained && !dets.is_empty() {
                     for (i, &mv) in moves.iter().enumerate() {
@@ -899,14 +923,14 @@ impl Bot for PimcBot {
         let keys: Vec<f32> = (0..n)
             .map(|i| {
                 let mut k = match decide {
-                    Decide::Mean => total[i] - conceal[i],
+                    Decide::Mean | Decide::ClippedMean(_) => total[i] - conceal[i],
                     Decide::Vote => votes[i] as f32,
                     Decide::Rank => ranks[i],
                     Decide::Optimistic(_) => top_sum[i] - conceal[i],
                 };
                 // The prior and the value net work in evaluation units, so they
                 // only make sense for the aggregations that average scores.
-                if matches!(decide, Decide::Mean | Decide::Optimistic(_)) {
+                if averages {
                     if !prior_logit.is_empty() {
                         k += prior_w * prior_logit[i];
                     }
@@ -1204,6 +1228,31 @@ mod tests {
                 assert!(four.local_row(n) <= 2);
             }
         }
+    }
+
+    #[test]
+    fn clipped_mean_caps_terminal_sample_scores() {
+        let mean = Decide::Mean;
+        let clipped = Decide::ClippedMean(2000);
+        for (v, expect) in [(1_000_000.0, 2000.0), (-999_781.0, -2000.0), (35.0, 35.0)] {
+            assert_eq!(mean.sample_score(v), v);
+            assert_eq!(clipped.sample_score(v), expect);
+        }
+        let mut g = game();
+        let plt = g.b.node(2, 5, 2);
+        let cic = g.b.node(2, 4, 2);
+        let ours = g.b.node(2, 5, 1);
+        g.force_place(2, plt, PLT);
+        g.force_place(2, cic, CIC);
+        g.force_place(0, ours, CIC);
+        g.turn = 0;
+        let mut bot = PimcBot::new(1, Weights::default(), 2, 4);
+        bot.decide = clipped;
+        let mv = bot.choose(&g, 0).expect("a move");
+        let r = bot.decision_report().expect("decision report");
+        assert_eq!(r.chosen, mv);
+        let chosen = r.moves.iter().find(|m| m.mv == mv).unwrap();
+        assert!((chosen.key - r.chosen_key).abs() < 0.001);
     }
 
     #[test]

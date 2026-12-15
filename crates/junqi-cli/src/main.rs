@@ -148,6 +148,19 @@ fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
             set_models(&mut b, 1.0);
             Box::new(b)
         }
+        // Sampling-ablation variant: canonical settings, but each sample's
+        // score is clamped to ±cap before averaging (default off).
+        k if k.starts_with("pimc4c") => {
+            let cap: u32 = k[6..].parse().unwrap_or(0);
+            assert!(cap > 0, "pimc4c needs a positive cap: {}", k);
+            let mut b = PimcBot::new(seed, w, 3, 8);
+            b.depth_four = 3;
+            b.samples_four = 4;
+            b.belief_guard = DEFAULT_BELIEF_GUARD;
+            b.decide = Decide::ClippedMean(cap);
+            set_models(&mut b, 1.0);
+            Box::new(b)
+        }
         // Information-set search (one decision per belief set, see isset.rs).
         // `iss2` is the control: it should reproduce the plain depth-2 PIMC.
         "iss2" => {
