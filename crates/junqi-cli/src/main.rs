@@ -26,7 +26,10 @@ fn num<T: std::str::FromStr>(args: &[String], key: &str, default: T) -> T {
 }
 
 fn belief_model() -> Option<Arc<BeliefModel>> {
-    let text = std::fs::read_to_string("models/belief-default.txt").ok()?;
+    // JUNQI_BELIEF lets a user or an experiment point at another model file
+    // without overwriting the default.
+    let path = std::env::var("JUNQI_BELIEF").unwrap_or_else(|_| "models/belief-default.txt".into());
+    let text = std::fs::read_to_string(path).ok()?;
     BeliefModel::load(&text).map(Arc::new)
 }
 
@@ -254,6 +257,15 @@ fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
             Box::new(b)
         }
         "pimc2b" => model_bot(seed, 1.0, 0.0, 2, 4),
+        "pimc2ba" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            if let Some(m) = belief_model() {
+                b.model = Some(m);
+                b.belief_lr = 1.0;
+                b.belief_ally = true;
+            }
+            Box::new(b)
+        }
         "pimc2b05" => model_bot(seed, 0.5, 0.0, 2, 4),
         "pimc2b2" => model_bot(seed, 2.0, 0.0, 2, 4),
         "pimc2bc" => model_bot(seed, 0.8, 0.35, 2, 4), // confidence-gated
@@ -271,6 +283,12 @@ fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
         "pimc2def" => {
             let mut b = PimcBot::new(seed, w, 2, 4);
             b.defensive_layout = true;
+            Box::new(b)
+        }
+        k if k.starts_with("pimc2v") => {
+            let v: u8 = k[6..].parse().unwrap_or(0);
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.layout_variant = v;
             Box::new(b)
         }
         // Old layout baseline: heuristic layout on every map. `pimc2` now
@@ -704,14 +722,15 @@ fn learn(args: &[String]) {
         lr: num(args, "--lr", 0.3f32),
         depth: num(args, "--depth", 1u32),
         samples: num(args, "--samples", 2u32),
+        hidden: num(args, "--hidden", 0usize),
         seed: num(args, "--seed", 12345u64),
         map: MapKind::parse(&arg(args, "--map", "two")).expect("bad map"),
         max_ply: 400,
         checkpoint_every: num(args, "--checkpoint", 20u32),
     };
     println!(
-        "learn map={} games={} epochs={} lr={} depth={} samples={}",
-        cfg.map.name(), cfg.games, cfg.epochs, cfg.lr, cfg.depth, cfg.samples
+        "learn map={} games={} epochs={} lr={} depth={} samples={} hidden={}",
+        cfg.map.name(), cfg.games, cfg.epochs, cfg.lr, cfg.depth, cfg.samples, cfg.hidden
     );
     let path = arg(args, "--out", "models/belief.txt");
     let mut bar = ProgressBar::new(cfg.games as u64, "learn games");
@@ -740,7 +759,7 @@ fn learn(args: &[String]) {
     println!(
         "done: {} samples, {} weights, final accuracy {:.3}, majority({}) {:.3}, trained={}",
         samples.len(),
-        model.w.len(),
+        model.num_weights(),
         accuracy_of(&model, &samples),
         NAMES[majority],
         base_acc,
@@ -748,6 +767,11 @@ fn learn(args: &[String]) {
     );
     if std::fs::write(&path, model.save()).is_ok() {
         println!("saved model to {}", path);
+    }
+    let val_games: u32 = num(args, "--val-games", 0u32);
+    if val_games > 0 {
+        let (acc, n) = junqi_ai::learn::eval_belief(&cfg, &model, val_games);
+        println!("validation: {} samples from {} games, accuracy {:.3}", n, val_games, acc);
     }
 }
 

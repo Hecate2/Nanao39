@@ -15,12 +15,15 @@ use crate::belief::{collect_samples, BeliefModel, Sample, NFEAT};
 use crate::bot::{Bot, PimcBot};
 use crate::eval::Weights;
 
+#[derive(Clone)]
 pub struct LearnCfg {
     pub games: u32,
     pub epochs: u32,
     pub lr: f32,
     pub depth: u32,
     pub samples: u32,
+    /// Hidden width of the belief model (0 = linear softmax).
+    pub hidden: usize,
     pub seed: u64,
     pub map: MapKind,
     pub max_ply: u32,
@@ -38,6 +41,7 @@ impl Default for LearnCfg {
             lr: 0.3,
             depth: 1,
             samples: 2,
+            hidden: 0,
             seed: 12345,
             map: MapKind::Two,
             max_ply: 400,
@@ -122,44 +126,36 @@ fn selfplay_one(
     out
 }
 
-/// Play self-play games, collect labeled samples, train the model. Reports
-/// progress once per epoch. Returns the trained model.
-pub fn learn_belief(
+/// Generate training samples from self-play games `first..first+count`, in
+/// parallel across the cores. Sample order is game order, so a run is
+/// reproducible regardless of thread scheduling.
+pub fn selfplay_samples(
     cfg: &LearnCfg,
-    on_log: impl FnMut(&LearnLog),
-) -> (BeliefModel, Vec<Sample>) {
-    learn_belief_to(cfg, None, on_log)
-}
-
-/// Same, but writes a checkpoint to `save` every `cfg.checkpoint_every` epochs
-/// (and once at the end), so a long run can be stopped without losing much work.
-pub fn learn_belief_to(
-    cfg: &LearnCfg,
-    save: Option<&str>,
-    mut on_log: impl FnMut(&LearnLog),
-) -> (BeliefModel, Vec<Sample>) {
+    first: u32,
+    count: u32,
+    mut on_progress: impl FnMut(u32, usize),
+) -> Vec<Sample> {
+    if count == 0 {
+        return Vec::new();
+    }
     let board = Arc::new(Board::new(cfg.map));
     let seats = if cfg.map == MapKind::Two {
         [true, false, true, false]
     } else {
         [true, true, true, true]
     };
-    let mut all: Vec<Sample> = Vec::new();
     let w = Weights::default();
-    // Games are independent. Run a batch of up to 50 games across the cores,
-    // then append their samples in game order, so the sample sequence (and
-    // therefore the trained weights) is identical to a serial run.
     let threads = crate::progress::cores().max(1);
-    let chunk = 50usize.max(threads).min(cfg.games.max(1) as usize);
-    let mut game = 0u32;
-    while game < cfg.games {
-        let end = (game as usize + chunk).min(cfg.games as usize) as u32;
-        let count = (end - game) as usize;
-        // Dynamic queue: game lengths vary, so static slices would leave
-        // threads idle while one finishes a long game.
+    let chunk = (threads * 8).max(200).min(count as usize);
+    let mut all: Vec<Sample> = Vec::new();
+    let mut game = first;
+    let end_all = first + count;
+    while game < end_all {
+        let end = (game as usize + chunk).min(end_all as usize) as u32;
+        let n = (end - game) as usize;
         let next = std::sync::atomic::AtomicU32::new(game);
         let part: Vec<(u32, Vec<Sample>)> = std::thread::scope(|sc| {
-            let workers = threads.min(count).max(1);
+            let workers = threads.min(n).max(1);
             let next = &next;
             let mut hs = Vec::new();
             for _ in 0..workers {
@@ -177,33 +173,67 @@ pub fn learn_belief_to(
                     local
                 }));
             }
-            let mut out = Vec::with_capacity(count);
+            let mut out = Vec::with_capacity(n);
             for h in hs {
                 out.extend(h.join().expect("learn worker"));
             }
-            // Restore game order so the sample sequence is identical to a
-            // serial run.
             out.sort_by_key(|(gi, _)| *gi);
             out
         });
         for (gi, samples) in part {
             all.extend(samples);
-            if (gi + 1) % 50 == 0 {
-                on_log(&LearnLog {
-                    game: gi + 1,
-                    samples: all.len(),
-                    epoch: 0,
-                    loss: 0.0,
-                    accuracy: 0.0,
-                });
-            }
+            on_progress(gi + 1, all.len());
         }
         game = end;
     }
+    all
+}
+
+/// Accuracy of a trained model on fresh self-play games (disjoint seeds).
+pub fn eval_belief(cfg: &LearnCfg, model: &BeliefModel, games: u32) -> (f32, usize) {
+    let mut vcfg = cfg.clone();
+    vcfg.seed ^= 0x9E37_79B9_7F4A_7C15;
+    let samples = selfplay_samples(&vcfg, 0, games, |_, _| {});
+    let ys: Vec<u8> = samples.iter().map(|s| s.label).collect();
+    let xs: Vec<[f32; NFEAT]> = samples.iter().map(|s| s.f).collect();
+    (accuracy(model, &xs, &ys), xs.len())
+}
+
+/// Play self-play games, collect labeled samples, train the model. Reports
+/// progress once per epoch. Returns the trained model.
+pub fn learn_belief(
+    cfg: &LearnCfg,
+    on_log: impl FnMut(&LearnLog),
+) -> (BeliefModel, Vec<Sample>) {
+    learn_belief_to(cfg, None, on_log)
+}
+
+/// Same, but writes a checkpoint to `save` every `cfg.checkpoint_every` epochs
+/// (and once at the end), so a long run can be stopped without losing much work.
+pub fn learn_belief_to(
+    cfg: &LearnCfg,
+    save: Option<&str>,
+    mut on_log: impl FnMut(&LearnLog),
+) -> (BeliefModel, Vec<Sample>) {
+    let all = selfplay_samples(cfg, 0, cfg.games, &mut |game, total| {
+        if game % 50 == 0 {
+            on_log(&LearnLog {
+                game: game as u32,
+                samples: total,
+                epoch: 0,
+                loss: 0.0,
+                accuracy: 0.0,
+            });
+        }
+    });
 
     let xs: Vec<[f32; NFEAT]> = all.iter().map(|s| s.f).collect();
     let ys: Vec<u8> = all.iter().map(|s| s.label).collect();
-    let mut model = BeliefModel::new();
+    let mut model = if cfg.hidden > 0 {
+        BeliefModel::new_mlp(cfg.hidden, cfg.seed ^ 0x1234)
+    } else {
+        BeliefModel::new()
+    };
     let mut rng = Rng::new(cfg.seed ^ 0xABCD);
     let mut acc = 0.0f32;
     let batch = 64usize.max(1);

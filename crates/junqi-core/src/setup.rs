@@ -247,12 +247,29 @@ pub fn heuristic_layout(b: &Board, player: u8, rng: &mut Rng, style: u8) -> Vec<
 ///
 /// Three mines screen every road into the flag. The six strongest pieces
 /// (`司令`/`军长` on the front row, `师长`/`旅长` in the first two rows) start
-/// forward, bombs wait in rows 2-3, and the rest is shuffled. Measured on the
-/// two-player map: 0.70 vs the old defensive generator over 400 paired games,
-/// and 0.80 vs the heuristic layout; on the four-player map it also wins team
-/// games (0.79 over 56) and 1v1 (0.80 over 100). Starting the big pieces in
-/// the middle/back rows is the main weakness of the old generator.
+/// forward, bombs wait in rows 2-3, and the rest is shuffled. The strongest
+/// pieces also prefer the edge columns of their rows: measured on the
+/// two-player map, this edge-column placement scores 0.60 over 1100 paired
+/// games against the previous center-neutral placement (0.62/0.61/0.59 on
+/// three independent seeds); the four-player map is also positive (0.53 over
+/// 200 1v1 games).
 pub fn defensive_layout(b: &Board, player: u8, rng: &mut Rng) -> Vec<(u32, u8)> {
+    defensive_layout_v(b, player, rng, 1)
+}
+
+fn local_col(b: &Board, node: u32) -> usize {
+    let h = b.home[node as usize];
+    if h < 0 {
+        0
+    } else {
+        (((node as i32 - b.camp_base[h as usize]) % 5) + 1) as usize
+    }
+}
+
+/// `variant == 0` reproduces the previous layout generator (kept for A/B
+/// ablations, `pimc2v0`); any other value uses the default edge-column
+/// placement above.
+pub fn defensive_layout_v(b: &Board, player: u8, rng: &mut Rng, variant: u8) -> Vec<(u32, u8)> {
     let setup = &b.setup[player as usize];
     let mut counts = [0u8; NUM_CODES];
     for c in FULL_SET {
@@ -261,14 +278,12 @@ pub fn defensive_layout(b: &Board, player: u8, rng: &mut Rng) -> Vec<(u32, u8)> 
     let mut out: Vec<(u32, u8)> = Vec::with_capacity(25);
     let mut free: Vec<u32> = setup.clone();
 
-    // Flag in one headquarters.
     let hqs = &b.hq[player as usize];
     let flag = *rng.pick(hqs).expect("headquarters");
     free.retain(|&n| n != flag);
     counts[FLAG as usize] -= 1;
     out.push((flag, FLAG));
 
-    // Mines on every road into the flag.
     let mut guards: Vec<u32> = b.road[flag as usize]
         .iter()
         .copied()
@@ -285,18 +300,30 @@ pub fn defensive_layout(b: &Board, player: u8, rng: &mut Rng) -> Vec<(u32, u8)> 
     }
 
     // High pieces in the front rows: CIC/ARM on row 1, DIV/BRG in rows 1-2.
+    // The default also prefers the edge columns, falling back to the whole
+    // row when the edge cells are full.
     for code in [CIC, ARM, DIV, BRG, DIV, BRG] {
-        let (lo, hi) = if code == CIC || code == ARM {
-            (1, 1)
-        } else {
-            (1, 2)
-        };
-        let cand: Vec<u32> = free
+        if counts[code as usize] == 0 {
+            continue;
+        }
+        let rows = if code == CIC || code == ARM { 1..=1 } else { 1..=2 };
+        let cells: Vec<u32> = free
             .iter()
             .copied()
-            .filter(|&n| (lo..=hi).contains(&b.local_row(n)))
+            .filter(|&n| rows.contains(&b.local_row(n)))
             .collect();
-        let node = rng.pick(&cand).copied();
+        let cand: Vec<u32> = if variant != 0 {
+            let edges: Vec<u32> = cells
+                .iter()
+                .copied()
+                .filter(|&n| matches!(local_col(b, n), 1 | 5))
+                .collect();
+            if edges.is_empty() { cells.clone() } else { edges }
+        } else {
+            cells.clone()
+        };
+        let pick = if cand.is_empty() { &cells } else { &cand };
+        let node = rng.pick(pick).copied();
         if let Some(n) = node {
             free.retain(|&x| x != n);
             counts[code as usize] -= 1;
@@ -304,7 +331,6 @@ pub fn defensive_layout(b: &Board, player: u8, rng: &mut Rng) -> Vec<(u32, u8)> 
         }
     }
 
-    // Any mine not used as a flag guard goes to the back two rows.
     while counts[MINE as usize] > 0 {
         let cand: Vec<u32> = free
             .iter()
@@ -317,7 +343,7 @@ pub fn defensive_layout(b: &Board, player: u8, rng: &mut Rng) -> Vec<(u32, u8)> 
         out.push((n, MINE));
     }
 
-    // Bombs wait in rows 2-3 to meet attackers, then any non-front row.
+    // Bombs wait in rows 2-3 to meet attackers, then anywhere but row 1.
     while counts[BOMB as usize] > 0 {
         let mut cand: Vec<u32> = free
             .iter()
@@ -337,7 +363,6 @@ pub fn defensive_layout(b: &Board, player: u8, rng: &mut Rng) -> Vec<(u32, u8)> 
         out.push((n, BOMB));
     }
 
-    // Everything else (spare HQ piece included) at random.
     let mut rest: Vec<u8> = Vec::new();
     for c in 1..NUM_CODES as u8 {
         for _ in 0..counts[c as usize] {
@@ -399,6 +424,36 @@ mod tests {
                     })
                     .count();
                 assert!(guards >= 2, "flag has {} guards", guards);
+            }
+        }
+    }
+
+    #[test]
+    fn default_layout_places_the_strong_pieces_on_the_side_rails() {
+        for kind in [MapKind::Two, MapKind::Four] {
+            let b = Board::new(kind);
+            let mut rng = Rng::new(23);
+            for p in 0..4u8 {
+                if !b.camp_exists[p as usize] {
+                    continue;
+                }
+                for _ in 0..20 {
+                    let l = defensive_layout(&b, p, &mut rng);
+                    let mut on_edge = 0;
+                    for &(n, c) in &l {
+                        if matches!(c, CIC | ARM | DIV | BRG)
+                            && b.local_row(n) <= 2
+                            && matches!(local_col(&b, n), 1 | 5)
+                        {
+                            on_edge += 1;
+                        }
+                        if matches!(c, CIC | ARM) {
+                            assert_eq!(b.local_row(n), 1);
+                            assert!(matches!(local_col(&b, n), 1 | 5));
+                        }
+                    }
+                    assert_eq!(on_edge, 4, "map {:?} seat {}: expect 4 high pieces on edge rails", kind, p);
+                }
             }
         }
     }

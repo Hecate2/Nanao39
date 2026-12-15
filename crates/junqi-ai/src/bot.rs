@@ -160,6 +160,8 @@ pub struct PimcBot {
     pub fixed_layout: bool,
     /// Use the flag-defending layout generator.
     pub defensive_layout: bool,
+    /// Experimental structural variant of the defensive generator.
+    pub layout_variant: u8,
     /// Use the flag-defending layout automatically on every map. The old
     /// generator was neutral on the four-player map, but the new forward
     /// high-piece structure wins team games there too (0.79 over 56 games),
@@ -186,6 +188,11 @@ pub struct PimcBot {
     pub model: Option<Arc<BeliefModel>>,
     /// Strength of the learned prior (0 = ignore it; 1.0 is the default).
     pub belief_lr: f32,
+    /// Also apply the learned belief prior to hidden *ally* pieces in team
+    /// games. Allies share the layout and move policy, so the same public
+    /// trajectory model can read them; this lets the search coordinate with
+    /// what the teammate is likely doing (CTDE-style shared belief).
+    pub belief_ally: bool,
     /// Only apply the prior when the model's top probability exceeds this.
     /// Filters out weak/noisy predictions, keeping strong reads (a railway
     /// turn, an unmoved back-line piece) that experts actually rely on.
@@ -281,6 +288,7 @@ impl PimcBot {
             quiet: true,
             fixed_layout: false,
             defensive_layout: false,
+            layout_variant: 1,
             auto_defensive: true,
             defensive_mix: 0.0,
             bounds: true,
@@ -288,6 +296,7 @@ impl PimcBot {
             turns: true,
             model: None,
             belief_lr: 1.0,
+            belief_ally: false,
             belief_conf: 0.0,
             belief_guard: 1.0,
             setup_prior: None,
@@ -471,7 +480,9 @@ impl PimcBot {
             if g.owner[i] == NOBODY || g.owner[i] == viewer {
                 continue;
             }
-            if g.teams[g.owner[i] as usize] == g.teams[viewer as usize] {
+            if !self.belief_ally
+                && g.teams[g.owner[i] as usize] == g.teams[viewer as usize]
+            {
                 continue;
             }
             if g.visible(viewer, i) != EMPTY {
@@ -860,7 +871,7 @@ impl Bot for PimcBot {
             // The defensive generator already places every role by structure.
             // Resampling and scoring it with the old static layout_score would
             // fight the structure (it penalizes high pieces on the front row).
-            return junqi_core::defensive_layout(b, seat, rng);
+            return junqi_core::setup::defensive_layout_v(b, seat, rng, self.layout_variant);
         }
         let gen = |rng: &mut Rng| -> Vec<(u32, u8)> {
             junqi_core::heuristic_layout(b, seat, rng, 1)

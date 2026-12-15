@@ -6,23 +6,51 @@
 //! likely a mine. This module learns that mapping from self-play instead of
 //! hand-coding every rule.
 //!
-//! No external ML library: a small multinomial logistic regression trained by
-//! SGD. Training data comes from self-play where the engine knows the true
-//! identity of every piece; features are built only from public signals
-//! (position, movement, fight results) — never from a hidden code. The trained
-//! weights bias the sampling prior in `determinize`.
+//! No external ML library: a small linear or one-hidden-layer softmax model
+//! (leaky ReLU) trained by SGD. Training data comes from self-play where the
+//! engine knows the true identity of every piece; features are built only from
+//! public signals (position, movement, fight results) — never from a hidden
+//! code. The trained weights bias the sampling prior in `determinize`.
 
 use junqi_core::*;
 
 use crate::eval::progress;
 
-/// Number of features fed to the logistic model.
-pub const NFEAT: usize = 32;
+/// Number of features fed to the belief model.
+pub const NFEAT: usize = 48;
+/// Maximum hidden width accepted by the one-hidden-layer model.
+pub const MAX_HIDDEN: usize = 64;
 
 fn manhattan(g: &Game, a: u32, b: u32) -> f32 {
     let (ax, ay) = (g.b.x[a as usize] as i32, g.b.y[a as usize] as i32);
     let (bx, by) = (g.b.x[b as usize] as i32, g.b.y[b as usize] as i32);
     ((ax - bx).abs() + (ay - by).abs()) as f32
+}
+
+/// Distance along a straight railway line if both points share one, else
+/// Manhattan distance.
+fn hop_len(g: &Game, from: u32, to: u32) -> f32 {
+    let mut best = manhattan(g, from, to);
+    for &(la, pa) in &g.b.lines_of[from as usize] {
+        for &(lb, pb) in &g.b.lines_of[to as usize] {
+            if la == lb {
+                let d = (pa as i32 - pb as i32).abs() as f32;
+                if d > best {
+                    best = d;
+                }
+            }
+        }
+    }
+    best
+}
+
+fn local_col(b: &Board, node: u32) -> usize {
+    let h = b.home[node as usize];
+    if h < 0 {
+        0
+    } else {
+        (((node as i32 - b.camp_base[h as usize]) % 5) + 1) as usize
+    }
 }
 
 /// Publicly observable features of one piece from its owner's point of view.
@@ -72,13 +100,27 @@ pub fn features(g: &Game, owner: u8, node: u32) -> [f32; NFEAT] {
     let mut visited_rows = 0u8;
     visited_rows |= 1 << g.b.local_row(start);
     let mut visited_center = g.b.home[start as usize] < 0;
-    let mut visited_camps = if g.b.nk[start as usize] == NodeKind::Camp { 1u32 } else { 0 };
+    let mut visited_camps = if g.b.nk[start as usize] == NodeKind::Camp {
+        1u32
+    } else {
+        0
+    };
     let mut retreated = false;
     let mut last_dist = 0.0f32;
     let mut max_dist = 0.0f32;
     let mut last_delta = 0.0f32;
     let mut dir_changes = 0u32;
     let mut last_vec: Option<(i32, i32)> = None;
+    // Extra trail statistics for the 48-feature model.
+    let mut rail_moves = 0u32;
+    let mut max_hop = 0.0f32;
+    let mut enemy_land_moves = 0u32;
+    let mut backtracks = 0u32;
+    let mut center_moves = 0u32;
+    let mut camp_moves = 0u32;
+    let mut fought = false;
+    let mut last_fight_ply = 0u32;
+    let mut last_was_capture = false;
     for (idx, h) in g.history.iter().enumerate() {
         if h.player == owner && h.from == pos && h.from != h.to {
             match h.fight {
@@ -94,27 +136,44 @@ pub fn features(g: &Game, owner: u8, node: u32) -> [f32; NFEAT] {
                     }
                     if h.fight == Fight::AttackerWins {
                         wins += 1;
+                        fought = true;
+                        last_fight_ply = ply;
                     }
+                    last_was_capture = h.fight == Fight::AttackerWins;
                     if g.b.is_engineer_only_move(h.from, h.to) {
                         turned = true;
+                    }
+                    if g.b.on_rail(h.from) || g.b.on_rail(h.to) {
+                        rail_moves += 1;
+                    }
+                    let hop = hop_len(g, h.from, h.to);
+                    if hop > max_hop {
+                        max_hop = hop;
                     }
                     let pr_from = progress(g, owner, h.from as usize);
                     let pr_to = progress(g, owner, h.to as usize);
                     let delta = pr_to - pr_from;
                     if delta < -0.01 {
                         retreated = true;
+                        backtracks += 1;
                     }
                     last_delta = delta;
                     if pr_to > max_prog {
                         max_prog = pr_to;
                     }
+                    let to_home = g.b.home[h.to as usize];
+                    if to_home >= 0 && g.teams[to_home as usize] != g.teams[owner as usize] {
+                        enemy_land_moves += 1;
+                    }
                     let rr = g.b.local_row(h.to);
                     visited_rows |= 1 << rr;
-                    if g.b.home[h.to as usize] < 0 {
+                    if to_home < 0 {
                         visited_center = true;
+                        center_moves += 1;
                     }
                     if g.b.nk[h.to as usize] == NodeKind::Camp {
                         visited_camps += 1;
+                        camp_moves += 1;
                     }
                     let d = manhattan(g, h.from, h.to);
                     last_dist = d;
@@ -144,6 +203,8 @@ pub fn features(g: &Game, owner: u8, node: u32) -> [f32; NFEAT] {
         {
             if h.fight == Fight::DefenderWins {
                 survived += 1;
+                fought = true;
+                last_fight_ply = (idx + 1) as u32;
             } else if matches!(h.fight, Fight::BothDie | Fight::AttackerWins) {
                 break;
             }
@@ -197,14 +258,51 @@ pub fn features(g: &Game, owner: u8, node: u32) -> [f32; NFEAT] {
     f[29] = (last_delta / 12.0).clamp(-1.0, 1.0);
     f[30] = ((progress(g, owner, i) - progress(g, owner, start as usize)) / 12.0).clamp(-1.0, 1.0);
     f[31] = (max_dist / 12.0).min(1.0);
+    // 32..47: extra public trail/geometry features.
+    let cur_col = local_col(&g.b, node);
+    let start_col = local_col(&g.b, start);
+    let start_on_rail = g.b.on_rail(start) as u8;
+    let start_hq = (g.b.nk[start as usize] == NodeKind::Hq) as u8;
+    f[32] = (rail_moves.min(8) as f32) / 8.0;
+    f[33] = (max_hop.min(8.0)) / 8.0;
+    f[34] = (enemy_land_moves.min(4) as f32) / 4.0;
+    f[35] = (backtracks.min(4) as f32) / 4.0;
+    f[36] = (center_moves.min(4) as f32) / 4.0;
+    f[37] = (camp_moves.min(4) as f32) / 4.0;
+    f[38] = start_hq as f32;
+    f[39] = start_on_rail as f32;
+    f[40] = matches!(cur_col, 1 | 5) as u8 as f32;
+    f[41] = matches!(start_col, 1 | 5) as u8 as f32;
+    f[42] = (cur_col == 3) as u8 as f32;
+    f[43] = if fought && last_fight_ply > 0 {
+        (g.ply.saturating_sub(last_fight_ply)) as f32 / g.ply.max(1) as f32
+    } else {
+        0.0
+    };
+    f[44] = if fought { 1.0 } else { 0.0 };
+    f[45] = if last_was_capture { 1.0 } else { 0.0 };
+    f[46] = (g.ply as f32 / 100.0).min(1.0);
+    f[47] = if moves > 0 {
+        (manhattan(g, start, node) / (moves as f32 * 4.0)).min(1.0)
+    } else {
+        0.0
+    };
     f
 }
 
-/// Multinomial logistic regression over the 12 piece codes.
-/// `w[code * NFEAT + k]` is the weight of feature k for that code.
+/// Linear or one-hidden-layer multinomial logistic model over the piece codes.
+///
+/// Linear (`hidden == 0`): `w[code * NFEAT + k]`.
+/// MLP (`hidden > 0`): leaky-ReLU hidden layer `w1[j * NFEAT + k]`, `b1[j]`,
+/// output `w2[c * hidden + j]`, `b2[c]`.
 #[derive(Clone)]
 pub struct BeliefModel {
     pub w: Vec<f32>,
+    pub hidden: usize,
+    pub w1: Vec<f32>,
+    pub b1: Vec<f32>,
+    pub w2: Vec<f32>,
+    pub b2: Vec<f32>,
     pub trained: bool,
 }
 
@@ -212,18 +310,73 @@ impl BeliefModel {
     pub fn new() -> BeliefModel {
         BeliefModel {
             w: vec![0.0; NUM_CODES * NFEAT],
+            hidden: 0,
+            w1: Vec::new(),
+            b1: Vec::new(),
+            w2: Vec::new(),
+            b2: Vec::new(),
             trained: false,
+        }
+    }
+
+    /// One hidden layer with deterministic Xavier-style random init.
+    pub fn new_mlp(hidden: usize, seed: u64) -> BeliefModel {
+        let h = hidden.clamp(1, MAX_HIDDEN);
+        let mut rng = Rng::new(seed);
+        let s1 = 0.7 / (NFEAT as f32).sqrt();
+        let s2 = 0.7 / (h as f32).sqrt();
+        let w1: Vec<f32> = (0..h * NFEAT).map(|_| (rng.unit() * 2.0 - 1.0) * s1).collect();
+        let b1 = vec![0.0f32; h];
+        let w2: Vec<f32> = (0..NUM_CODES * h).map(|_| (rng.unit() * 2.0 - 1.0) * s2).collect();
+        let b2 = vec![0.0f32; NUM_CODES];
+        BeliefModel {
+            w: Vec::new(),
+            hidden: h,
+            w1,
+            b1,
+            w2,
+            b2,
+            trained: false,
+        }
+    }
+
+    pub fn num_weights(&self) -> usize {
+        if self.hidden == 0 {
+            self.w.len()
+        } else {
+            self.w1.len() + self.b1.len() + self.w2.len() + self.b2.len()
         }
     }
 
     /// Logits for a feature vector, one per code (index 0 unused/empty).
     fn logits(&self, f: &[f32; NFEAT]) -> [f32; NUM_CODES] {
         let mut out = [0.0f32; NUM_CODES];
-        for c in 1..NUM_CODES {
-            let base = c * NFEAT;
-            let mut s = 0.0f32;
+        if self.hidden == 0 {
+            for c in 1..NUM_CODES {
+                let base = c * NFEAT;
+                let mut s = 0.0f32;
+                for k in 0..NFEAT {
+                    s += self.w[base + k] * f[k];
+                }
+                out[c] = s;
+            }
+            return out;
+        }
+        let h = self.hidden.min(MAX_HIDDEN);
+        let mut act = [0.0f32; MAX_HIDDEN];
+        for j in 0..h {
+            let base = j * NFEAT;
+            let mut s = self.b1[j];
             for k in 0..NFEAT {
-                s += self.w[base + k] * f[k];
+                s += self.w1[base + k] * f[k];
+            }
+            act[j] = if s > 0.0 { s } else { 0.01 * s };
+        }
+        for c in 1..NUM_CODES {
+            let base = c * h;
+            let mut s = self.b2[c];
+            for j in 0..h {
+                s += self.w2[base + j] * act[j];
             }
             out[c] = s;
         }
@@ -263,12 +416,22 @@ impl BeliefModel {
         out
     }
 
-    /// Serialize weights as whitespace-separated floats (first token = 1).
+    /// Serialize weights as whitespace-separated floats.
+    /// Linear: first token 1; MLP: first tokens `2 <hidden>`.
     pub fn save(&self) -> String {
         let mut s = String::new();
-        s.push_str("1 ");
-        for &w in &self.w {
-            s.push_str(&format!("{:.5} ", w));
+        if self.hidden == 0 {
+            s.push_str("1 ");
+            for &w in &self.w {
+                s.push_str(&format!("{:.5} ", w));
+            }
+        } else {
+            s.push_str(&format!("2 {} ", self.hidden));
+            for v in [&self.w1, &self.b1, &self.w2, &self.b2] {
+                for &w in v.iter() {
+                    s.push_str(&format!("{:.5} ", w));
+                }
+            }
         }
         s.trim_end().to_string()
     }
@@ -276,18 +439,60 @@ impl BeliefModel {
     /// Load weights produced by `save`.
     pub fn load(text: &str) -> Option<BeliefModel> {
         let nums: Vec<f32> = text.split_whitespace().filter_map(|t| t.parse().ok()).collect();
-        if nums.len() != NUM_CODES * NFEAT + 1 || nums[0] != 1.0 {
+        if nums.is_empty() {
             return None;
         }
-        Some(BeliefModel {
-            w: nums[1..].to_vec(),
-            trained: true,
-        })
+        if nums[0] == 1.0 {
+            if nums.len() != NUM_CODES * NFEAT + 1 {
+                return None;
+            }
+            return Some(BeliefModel {
+                w: nums[1..].to_vec(),
+                hidden: 0,
+                w1: Vec::new(),
+                b1: Vec::new(),
+                w2: Vec::new(),
+                b2: Vec::new(),
+                trained: true,
+            });
+        }
+        if nums[0] == 2.0 && nums.len() >= 2 {
+            let hidden = nums[1] as usize;
+            if hidden == 0 || hidden > MAX_HIDDEN {
+                return None;
+            }
+            let n1 = hidden * NFEAT;
+            let n2 = NUM_CODES * hidden;
+            if nums.len() != 2 + n1 + hidden + n2 + NUM_CODES {
+                return None;
+            }
+            let mut at = 2;
+            let w1 = nums[at..at + n1].to_vec();
+            at += n1;
+            let b1 = nums[at..at + hidden].to_vec();
+            at += hidden;
+            let w2 = nums[at..at + n2].to_vec();
+            at += n2;
+            let b2 = nums[at..at + NUM_CODES].to_vec();
+            return Some(BeliefModel {
+                w: Vec::new(),
+                hidden,
+                w1,
+                b1,
+                w2,
+                b2,
+                trained: true,
+            });
+        }
+        None
     }
 
     /// One SGD step on a batch of labeled samples. Returns mean loss.
     /// `labels` holds the true code (1..NUM_CODES) for each sample.
     pub fn train_step(&mut self, xs: &[[f32; NFEAT]], labels: &[u8], lr: f32) -> f32 {
+        if self.hidden > 0 {
+            return self.train_step_mlp(xs, labels, lr);
+        }
         let mut loss = 0.0f32;
         let n = xs.len().min(labels.len()).max(1);
         for (f, &label) in xs.iter().zip(labels.iter()) {
@@ -314,6 +519,76 @@ impl BeliefModel {
                 let base = c * NFEAT;
                 for k in 0..NFEAT {
                     self.w[base + k] -= lr * d * f[k] / n as f32;
+                }
+            }
+        }
+        self.trained = true;
+        loss / n as f32
+    }
+
+    fn train_step_mlp(&mut self, xs: &[[f32; NFEAT]], labels: &[u8], lr: f32) -> f32 {
+        let mut loss = 0.0f32;
+        let n = xs.len().min(labels.len()).max(1);
+        let scale = lr / n as f32;
+        let h = self.hidden.min(MAX_HIDDEN);
+        let mut pre = [0.0f32; MAX_HIDDEN];
+        let mut act = [0.0f32; MAX_HIDDEN];
+        let mut dh = [0.0f32; MAX_HIDDEN];
+        for (f, &label) in xs.iter().zip(labels.iter()) {
+            if label == 0 || label as usize >= NUM_CODES {
+                continue;
+            }
+            for j in 0..h {
+                let base = j * NFEAT;
+                let mut s = self.b1[j];
+                for k in 0..NFEAT {
+                    s += self.w1[base + k] * f[k];
+                }
+                pre[j] = s;
+                act[j] = if s > 0.0 { s } else { 0.01 * s };
+            }
+            let mut maxl = f32::NEG_INFINITY;
+            let mut logits = [0.0f32; NUM_CODES];
+            for c in 1..NUM_CODES {
+                let base = c * h;
+                let mut s = self.b2[c];
+                for j in 0..h {
+                    s += self.w2[base + j] * act[j];
+                }
+                logits[c] = s;
+                maxl = maxl.max(s);
+            }
+            let mut sum = 0.0f32;
+            let mut probs = [0.0f32; NUM_CODES];
+            for c in 1..NUM_CODES {
+                probs[c] = (logits[c] - maxl).exp();
+                sum += probs[c];
+            }
+            for c in 1..NUM_CODES {
+                probs[c] /= sum;
+            }
+            loss -= (probs[label as usize] + 1e-9).ln();
+            for j in 0..h {
+                dh[j] = 0.0;
+            }
+            for c in 1..NUM_CODES {
+                let d = probs[c] - if c == label as usize { 1.0 } else { 0.0 };
+                self.b2[c] -= scale * d;
+                let base = c * h;
+                for j in 0..h {
+                    let wj = self.w2[base + j];
+                    dh[j] += wj * d;
+                    self.w2[base + j] = wj - scale * d * act[j];
+                }
+            }
+            for j in 0..h {
+                if pre[j] > 0.0 || dh[j] != 0.0 {
+                    let dj = dh[j] * if pre[j] > 0.0 { 1.0 } else { 0.01 };
+                    self.b1[j] -= scale * dj;
+                    let base = j * NFEAT;
+                    for k in 0..NFEAT {
+                        self.w1[base + k] -= scale * dj * f[k];
+                    }
                 }
             }
         }
@@ -393,5 +668,33 @@ mod tests {
         let avail = [0u8, 1, 3, 2, 3, 3, 3, 2, 2, 2, 2, 1, 1];
         let p = m.posterior(&f, &avail);
         assert!(p[ENG as usize] > p[CIC as usize], "learned turn=>engineer");
+    }
+
+    #[test]
+    fn mlp_save_load_and_learn() {
+        let mut m = BeliefModel::new_mlp(12, 7);
+        let mut xs = Vec::new();
+        let mut ys = Vec::new();
+        for _ in 0..120 {
+            let mut f = [0.0f32; NFEAT];
+            f[0] = 1.0;
+            f[8] = 1.0;
+            xs.push(f);
+            ys.push(ENG);
+        }
+        for _ in 0..200 {
+            m.train_step(&xs, &ys, 0.5);
+        }
+        let text = m.save();
+        let m2 = BeliefModel::load(&text).expect("roundtrip");
+        assert_eq!(m2.hidden, 12);
+        let f = xs[0];
+        let avail = [0u8, 1, 3, 2, 3, 3, 3, 2, 2, 2, 2, 1, 1];
+        let p = m.posterior(&f, &avail);
+        let p2 = m2.posterior(&f, &avail);
+        for c in 0..NUM_CODES {
+            assert!((p[c] - p2[c]).abs() < 1e-4, "posterior changed after save/load");
+        }
+        assert!(p[ENG as usize] > p[CIC as usize]);
     }
 }
