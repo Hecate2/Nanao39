@@ -82,6 +82,12 @@ fn accuracy(model: &BeliefModel, xs: &[[f32; NFEAT]], ys: &[u8]) -> f32 {
 /// Play one self-play game and collect its labeled samples. Each game has its
 /// own RNG streams, so games are independent and can run on any thread; the
 /// samples and the bot decisions are the same as in a serial run.
+///
+/// Two-player games seat bots at 0 and 2 as before (same seeds and layout
+/// order, so existing training runs reproduce). Four-player team games seat
+/// one bot per active seat; before this fix only seats 0 and 2 had pieces and
+/// on the four-player board those are teammates, so no real team game was
+/// ever played.
 fn selfplay_one(
     cfg: &LearnCfg,
     board: &Arc<Board>,
@@ -91,30 +97,41 @@ fn selfplay_one(
 ) -> Vec<Sample> {
     let mut rng = Rng::new(cfg.seed + gi as u64 * 104729);
     let mut g = Game::with_seats(board.clone(), Visibility::Dark, seats);
-    let mut a = PimcBot::new(cfg.seed + gi as u64, w.clone(), cfg.depth, cfg.samples);
-    let mut b = PimcBot::new(cfg.seed + gi as u64 + 999, w.clone(), cfg.depth, cfg.samples);
-    // The games themselves run in parallel, so one bot must stay single
-    // threaded.
-    a.threads = 1;
-    b.threads = 1;
-    let la = a.layout(board, 0, &mut rng);
-    let lb = b.layout(board, 2, &mut rng);
-    for &(n, c) in &la {
-        g.force_place(0, n, c);
-    }
-    for &(n, c) in &lb {
-        g.force_place(2, n, c);
+    let mut bots: [Option<PimcBot>; 4] = std::array::from_fn(|p| {
+        if !seats[p] {
+            return None;
+        }
+        let off = match p {
+            0 => 0,
+            1 => 500,
+            2 => 999,
+            _ => 1500,
+        };
+        let mut bot = PimcBot::new(
+            cfg.seed + gi as u64 + off,
+            w.clone(),
+            cfg.depth,
+            cfg.samples,
+        );
+        // The games themselves run in parallel, so one bot must stay single
+        // threaded.
+        bot.threads = 1;
+        Some(bot)
+    });
+    for p in 0..4usize {
+        if let Some(bot) = bots[p].as_mut() {
+            let layout = bot.layout(board, p as u8, &mut rng);
+            for &(n, c) in &layout {
+                g.force_place(p as u8, n, c);
+            }
+        }
     }
     while g.status == Status::Playing && g.ply < cfg.max_ply {
-        let seat = g.turn;
-        let mv = if seat == 0 {
-            a.choose(&g, 0)
-        } else if seat == 2 {
-            b.choose(&g, 2)
-        } else {
-            None
+        let seat = g.turn as usize;
+        let Some(bot) = bots[seat].as_mut() else {
+            break;
         };
-        match mv {
+        match bot.choose(&g, seat as u8) {
             Some(m) => {
                 g.apply(m);
             }
@@ -298,5 +315,27 @@ mod tests {
         let (model, samples) = learn_belief(&cfg, |_| {});
         assert!(model.trained);
         assert!(!samples.is_empty(), "self-play should yield labeled samples");
+    }
+
+    #[test]
+    fn four_player_selfplay_plays_a_real_game() {
+        let cfg = LearnCfg {
+            games: 4,
+            epochs: 1,
+            depth: 1,
+            samples: 1,
+            map: MapKind::Four,
+            ..Default::default()
+        };
+        let samples = selfplay_samples(&cfg, 0, cfg.games, |_, _| {});
+        assert!(!samples.is_empty(), "four-player self-play should yield samples");
+        // Before the fix only seats 0/2 were laid out (as teammates) and the
+        // game ended immediately with both untouched layouts: ~48 samples per
+        // game. Real four-player games end with many fewer survivors.
+        assert!(
+            samples.len() < 160,
+            "expected real four-player games, got {} samples",
+            samples.len()
+        );
     }
 }
