@@ -147,13 +147,11 @@ pub struct PimcBot {
     pub w: Weights,
     pub depth: u32,
     /// Depth on the four-player map (0 = use `depth` everywhere). Depth 3 is
-    /// worth about +0.10 on either map, but the four-player map has twice the
-    /// branching factor and costs ~1.9 s/move there versus ~50 ms on the
-    /// two-player map, so the default keeps it at 2.
+    /// worth about +0.07 over depth 2 in team games; the default uses depth 3
+    /// with 4 samples there (~100 ms/move on two threads, 22 ms on all cores).
     pub depth_four: u32,
     pub samples: u32,
-    /// Samples on the four-player map (0 = use `samples`). Same reason as
-    /// `depth_four`.
+    /// Samples on the four-player map (0 = use `samples`).
     pub samples_four: u32,
     pub decide: Decide,
     /// Search captures beyond the depth limit (see `search::quiesce`).
@@ -162,10 +160,11 @@ pub struct PimcBot {
     pub fixed_layout: bool,
     /// Use the flag-defending layout generator.
     pub defensive_layout: bool,
-    /// Use the flag-defending layout automatically on the two-player map.
-    /// A fully guarded flag is worth about +0.14 there (800 paired games),
-    /// while it is neutral on the four-player map, so the default is
-    /// map-dependent. Set to false for the old heuristic-layout baseline.
+    /// Use the flag-defending layout automatically on every map. The old
+    /// generator was neutral on the four-player map, but the new forward
+    /// high-piece structure wins team games there too (0.79 over 56 games),
+    /// so the default is now map-independent. Set to false for the old
+    /// heuristic-layout baseline (`pimc2hm`).
     pub auto_defensive: bool,
     /// Mix in the defensive generator for this fraction of games (0..1).
     /// When set it overrides `auto_defensive`, so the caller gets exactly the
@@ -181,9 +180,11 @@ pub struct PimcBot {
     pub deaths: bool,
     /// Infer hidden engineers from railway turns in the move log.
     pub turns: bool,
-    /// Optional learned prior over hidden piece identities.
+    /// Optional learned prior over hidden piece identities. The CLI default
+    /// `pimc` and the server `hard`/`master` profiles load
+    /// `models/belief-default.txt` when present; without it the prior is off.
     pub model: Option<Arc<BeliefModel>>,
-    /// Strength of the learned prior (0 = ignore it).
+    /// Strength of the learned prior (0 = ignore it; 1.0 is the default).
     pub belief_lr: f32,
     /// Only apply the prior when the model's top probability exceeds this.
     /// Filters out weak/noisy predictions, keeping strong reads (a railway
@@ -555,8 +556,7 @@ impl Bot for PimcBot {
         // two-player map, heuristic elsewhere.
         if self.setup_strength > 0.0 && self.setup_prior.is_none() {
             let b = g.b.clone();
-            let use_def = self.defensive_layout
-                || (self.auto_defensive && b.kind == MapKind::Two);
+            let use_def = self.defensive_layout || self.auto_defensive;
             let prior = SetupPrior::learn(
                 &b,
                 move |bd, p, r| {
@@ -854,14 +854,16 @@ impl Bot for PimcBot {
             || if self.defensive_mix > 0.0 {
                 rng.unit() < self.defensive_mix
             } else {
-                self.auto_defensive && b.kind == MapKind::Two
+                self.auto_defensive
             };
+        if use_def {
+            // The defensive generator already places every role by structure.
+            // Resampling and scoring it with the old static layout_score would
+            // fight the structure (it penalizes high pieces on the front row).
+            return junqi_core::defensive_layout(b, seat, rng);
+        }
         let gen = |rng: &mut Rng| -> Vec<(u32, u8)> {
-            if use_def {
-                junqi_core::defensive_layout(b, seat, rng)
-            } else {
-                junqi_core::heuristic_layout(b, seat, rng, 1)
-            }
+            junqi_core::heuristic_layout(b, seat, rng, 1)
         };
         let tries = self.layout_tries.max(1);
         let mut cands: Vec<(Vec<(u32, u8)>, f32)> = Vec::with_capacity(tries as usize);
@@ -1011,15 +1013,19 @@ mod tests {
     }
 
     #[test]
-    fn auto_defensive_is_off_on_the_four_player_map() {
+    fn auto_defensive_applies_to_the_four_player_map() {
         let four = Board::new(MapKind::Four);
         let mut a = PimcBot::new(7, Weights::default(), 2, 4);
-        let mut b = PimcBot::new(7, Weights::default(), 2, 4);
-        b.auto_defensive = false;
-        let lax = a.layout(&four, 0, &mut Rng::new(5));
-        let lb = b.layout(&four, 0, &mut Rng::new(5));
-        assert_eq!(lax, lb, "four-player layout must ignore auto_defensive");
-        assert!(validate(&four, 0, &lax).is_ok());
+        let l = a.layout(&four, 0, &mut Rng::new(5));
+        assert!(validate(&four, 0, &l).is_ok());
+        for &(n, c) in &l {
+            if matches!(c, CIC | ARM) {
+                assert_eq!(four.local_row(n), 1);
+            }
+            if matches!(c, DIV | BRG) {
+                assert!(four.local_row(n) <= 2);
+            }
+        }
     }
 
     #[test]

@@ -2,8 +2,21 @@
 
 use std::sync::Arc;
 
+use junqi_ai::belief::BeliefModel;
 use junqi_ai::{Bot, GreedyBot, PimcBot, Weights};
 use junqi_core::*;
+
+/// Load the trained hidden-piece belief model if it is next to the server.
+/// Without the file the bot falls back to the plain search.
+fn with_belief(mut b: PimcBot) -> PimcBot {
+    if let Ok(text) = std::fs::read_to_string("models/belief-default.txt") {
+        if let Some(m) = BeliefModel::load(&text) {
+            b.model = Some(Arc::new(m));
+            b.belief_lr = 1.0;
+        }
+    }
+    b
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SeatKind {
@@ -163,18 +176,18 @@ impl Room {
         let w = Weights::default();
         match self.seats[seat].profile.as_str() {
             "easy" => Box::new(GreedyBot::new(seed, w)),
-            // Depth 3 with four samples is the strongest setting measured on
-            // both maps (+0.11 mirror, +0.06 vs the old layout, +0.10 on the
-            // four-player map), but the four-player map has twice the branching
-            // factor, so it keeps depth 2 there to stay interactive.
-            "hard" => Box::new(PimcBot::new(seed, w, 2, 4)),
+            "hard" => Box::new(with_belief(PimcBot::new(seed, w, 2, 4))),
+            // Depth 3 on both maps (4 samples on the four-player map) with
+            // the trained belief model. On an M4 Pro this is about 16 ms/move
+            // on the two-player map and 22 ms/move on the four-player map
+            // with all cores; ~100 ms with two threads.
             "master" => {
                 let mut b = PimcBot::new(seed, w, 3, 8);
-                b.depth_four = 2;
+                b.depth_four = 3;
                 b.samples_four = 4;
-                Box::new(b)
+                Box::new(with_belief(b))
             }
-            _ => Box::new(PimcBot::new(seed, w, 2, 4)),
+            _ => Box::new(with_belief(PimcBot::new(seed, w, 2, 4))),
         }
     }
 

@@ -25,15 +25,18 @@ fn num<T: std::str::FromStr>(args: &[String], key: &str, default: T) -> T {
     arg(args, key, "").parse().unwrap_or(default)
 }
 
+fn belief_model() -> Option<Arc<BeliefModel>> {
+    let text = std::fs::read_to_string("models/belief-default.txt").ok()?;
+    BeliefModel::load(&text).map(Arc::new)
+}
+
 fn model_bot(seed: u64, strength: f32, conf: f32, depth: u32, samples: u32) -> Box<dyn Bot> {
     let w = Weights::default();
     let mut b = PimcBot::new(seed, w, depth, samples);
-    if let Ok(text) = std::fs::read_to_string("models/belief-default.txt") {
-        if let Some(m) = BeliefModel::load(&text) {
-            b.model = Some(std::sync::Arc::new(m));
-            b.belief_lr = strength;
-            b.belief_conf = conf;
-        }
+    if let Some(m) = belief_model() {
+        b.model = Some(m);
+        b.belief_lr = strength;
+        b.belief_conf = conf;
     }
     Box::new(b)
 }
@@ -43,12 +46,10 @@ fn model_bot(seed: u64, strength: f32, conf: f32, depth: u32, samples: u32) -> B
 /// own moved pieces to that same model.
 fn conceal_bot(seed: u64, strength: f32, depth: u32, samples: u32) -> Box<dyn Bot> {
     let mut b = PimcBot::new(seed, Weights::default(), depth, samples);
-    if let Ok(text) = std::fs::read_to_string("models/belief-default.txt") {
-        if let Some(m) = BeliefModel::load(&text) {
-            b.model = Some(std::sync::Arc::new(m));
-            b.belief_lr = 0.0; // don't use the model as a sampling prior
-            b.conceal = strength;
-        }
+    if let Some(m) = belief_model() {
+        b.model = Some(m);
+        b.belief_lr = 0.0; // don't use the model as a sampling prior
+        b.conceal = strength;
     }
     Box::new(b)
 }
@@ -79,14 +80,18 @@ fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
         "pimc2" => Box::new(PimcBot::new(seed, w, 2, 4)),
         "pimc3" => Box::new(PimcBot::new(seed, w, 3, 2)),
         // Canonical default: depth 3 with 8 samples on the two-player map and
-        // depth 2 with 4 on the four-player one (it has twice the branching
-        // factor). `pimc3s8` is the same without the map override; `pimc2` is
-        // the old default, kept as the reference every ablation in docs/AI.md
-        // is measured against.
+        // depth 3 with 4 on the four-player one, forward flag-defending layout
+        // on both maps, and the trained belief model if present. `pimc3s8` is
+        // the same without the map override/model; `pimc2` is the old depth-2
+        // reference every ablation in docs/AI.md is measured against.
         "pimc" => {
             let mut b = PimcBot::new(seed, w, 3, 8);
-            b.depth_four = 2;
+            b.depth_four = 3;
             b.samples_four = 4;
+            if let Some(m) = belief_model() {
+                b.model = Some(m);
+                b.belief_lr = 1.0;
+            }
             Box::new(b)
         }
         // Information-set search (one decision per belief set, see isset.rs).
@@ -268,8 +273,9 @@ fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
             b.defensive_layout = true;
             Box::new(b)
         }
-        // Old baseline: heuristic layout on every map. `pimc2` now switches
-        // to the flag-defending layout on the two-player map.
+        // Old layout baseline: heuristic layout on every map. `pimc2` now
+        // uses the flag-defending layout on both maps (`pimc2hm` reproduces
+        // the old heuristic-layout behaviour for ablations).
         "pimc2hm" => {
             let mut b = PimcBot::new(seed, w, 2, 4);
             b.auto_defensive = false;
@@ -589,20 +595,21 @@ fn team_match(args: &[String]) {
     let vis = Visibility::parse(&arg(args, "--vis", "dark")).expect("bad vis");
     let ka = arg(args, "--a", "pimc");
     let kb = arg(args, "--b", "greedy");
+    let seed: u64 = num(args, "--seed", 900u64);
     let (mut aw, mut bw, mut dr) = (0u32, 0u32, 0u32);
     let mut ms = 0.0f64;
     for i in 0..games {
-        let mut s0 = make(&ka, 100 + i as u64);
-        let mut s1 = make(&kb, 200 + i as u64);
-        let mut s2 = make(&ka, 300 + i as u64);
-        let mut s3 = make(&kb, 400 + i as u64);
+        let mut s0 = make(&ka, seed + 100 + i as u64);
+        let mut s1 = make(&kb, seed + 200 + i as u64);
+        let mut s2 = make(&ka, seed + 300 + i as u64);
+        let mut s3 = make(&kb, seed + 400 + i as u64);
         let r = junqi_ai::arena::play_game4(
             s0.as_mut(),
             s1.as_mut(),
             s2.as_mut(),
             s3.as_mut(),
             vis,
-            900 + i as u64 * 17,
+            seed + i as u64 * 17,
             400,
         );
         ms += r.ms_a;

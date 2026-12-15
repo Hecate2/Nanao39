@@ -17,64 +17,186 @@ use junqi_core::*;
 use crate::eval::progress;
 
 /// Number of features fed to the logistic model.
-pub const NFEAT: usize = 16;
+pub const NFEAT: usize = 32;
+
+fn manhattan(g: &Game, a: u32, b: u32) -> f32 {
+    let (ax, ay) = (g.b.x[a as usize] as i32, g.b.y[a as usize] as i32);
+    let (bx, by) = (g.b.x[b as usize] as i32, g.b.y[b as usize] as i32);
+    ((ax - bx).abs() + (ay - by).abs()) as f32
+}
 
 /// Publicly observable features of one piece from its owner's point of view.
+///
+/// The move log is replayed as a *trail*: the old version only looked at
+/// moves out of the current square, so a piece that zig-zagged earlier looked
+/// as if it had never moved. The trail gives total moves, start square,
+/// retreats, visited rows/camps, long railway hops and fights survived, which
+/// is what human readers use to guess a hidden rank.
 pub fn features(g: &Game, owner: u8, node: u32) -> [f32; NFEAT] {
-    let mut f = [0.0f32; NFEAT];
-    let i = node as usize;
-    let row = g.b.local_row(node) as f32; // 1 = own front .. 6 = own back, 0 = centre
-    f[0] = 1.0; // bias
-    f[1] = row / 6.0; // how far back it sits
-    f[2] = if g.b.on_rail(node) { 1.0 } else { 0.0 };
-    f[3] = if g.b.nk[i] == NodeKind::Camp { 1.0 } else { 0.0 };
-
-    let mut moves_out = 0u32;
-    let mut moved_here = false;
-    let mut fights_won = 0u32;
-    let mut fights_lost = 0u32;
-    let mut last_ply = 0u32;
-    let mut turned = false;
-    for h in &g.history {
-        if h.player != owner {
-            continue;
-        }
-        if h.from == node {
-            moves_out += 1;
-            last_ply = g.ply.max(last_ply);
-            if g.b.is_engineer_only_move(h.from, h.to) {
-                turned = true;
+    // Find where this piece started by walking its arrivals backwards. Only
+    // the public move log is used (positions, turn order and fight outcome).
+    let mut start = node;
+    let mut limit = g.history.len();
+    loop {
+        let mut prev = None;
+        for idx in (0..limit).rev() {
+            let h = &g.history[idx];
+            if h.player == owner
+                && h.to == start
+                && h.from != start
+                && matches!(h.fight, Fight::Moved | Fight::AttackerWins)
+            {
+                prev = Some((h.from, idx));
+                break;
             }
         }
-        if h.to == node {
-            moved_here = true;
-            if h.fight == Fight::AttackerWins {
-                fights_won += 1;
-            } else if h.fight == Fight::DefenderWins || h.fight == Fight::BothDie {
-                fights_lost += 1;
+        match prev {
+            Some((from, idx)) => {
+                start = from;
+                limit = idx;
+            }
+            None => break,
+        }
+    }
+
+    // Replay the log forward, following the piece from `start` to `node`.
+    let mut pos = start;
+    let mut moves = 0u32;
+    let mut wins = 0u32;
+    let mut survived = 0u32;
+    let mut turned = false;
+    let mut first_ply = 0u32;
+    let mut last_ply = 0u32;
+    let mut recent = 0u32;
+    let mut max_prog = progress(g, owner, start as usize);
+    let mut visited_rows = 0u8;
+    visited_rows |= 1 << g.b.local_row(start);
+    let mut visited_center = g.b.home[start as usize] < 0;
+    let mut visited_camps = if g.b.nk[start as usize] == NodeKind::Camp { 1u32 } else { 0 };
+    let mut retreated = false;
+    let mut last_dist = 0.0f32;
+    let mut max_dist = 0.0f32;
+    let mut last_delta = 0.0f32;
+    let mut dir_changes = 0u32;
+    let mut last_vec: Option<(i32, i32)> = None;
+    for (idx, h) in g.history.iter().enumerate() {
+        if h.player == owner && h.from == pos && h.from != h.to {
+            match h.fight {
+                Fight::Moved | Fight::AttackerWins => {
+                    let ply = (idx + 1) as u32;
+                    moves += 1;
+                    if moves == 1 {
+                        first_ply = ply;
+                    }
+                    last_ply = ply;
+                    if idx + 8 >= g.history.len() {
+                        recent += 1;
+                    }
+                    if h.fight == Fight::AttackerWins {
+                        wins += 1;
+                    }
+                    if g.b.is_engineer_only_move(h.from, h.to) {
+                        turned = true;
+                    }
+                    let pr_from = progress(g, owner, h.from as usize);
+                    let pr_to = progress(g, owner, h.to as usize);
+                    let delta = pr_to - pr_from;
+                    if delta < -0.01 {
+                        retreated = true;
+                    }
+                    last_delta = delta;
+                    if pr_to > max_prog {
+                        max_prog = pr_to;
+                    }
+                    let rr = g.b.local_row(h.to);
+                    visited_rows |= 1 << rr;
+                    if g.b.home[h.to as usize] < 0 {
+                        visited_center = true;
+                    }
+                    if g.b.nk[h.to as usize] == NodeKind::Camp {
+                        visited_camps += 1;
+                    }
+                    let d = manhattan(g, h.from, h.to);
+                    last_dist = d;
+                    if d > max_dist {
+                        max_dist = d;
+                    }
+                    let vec = (
+                        g.b.x[h.to as usize] as i32 - g.b.x[h.from as usize] as i32,
+                        g.b.y[h.to as usize] as i32 - g.b.y[h.from as usize] as i32,
+                    );
+                    if let Some(v) = last_vec {
+                        if v != vec {
+                            dir_changes += 1;
+                        }
+                    }
+                    last_vec = Some(vec);
+                    pos = h.to;
+                }
+                // The tracked piece cannot die and still be on the board;
+                // ignore contradictory events instead of corrupting stats.
+                _ => break,
+            }
+        } else if h.player != owner
+            && h.to == pos
+            && h.def_owner == owner
+            && g.teams[h.player as usize] != g.teams[owner as usize]
+        {
+            if h.fight == Fight::DefenderWins {
+                survived += 1;
+            } else if matches!(h.fight, Fight::BothDie | Fight::AttackerWins) {
+                break;
             }
         }
     }
-    f[4] = (moves_out.min(8) as f32) / 8.0;
-    f[5] = if moved_here { 1.0 } else { 0.0 };
-    f[6] = (fights_won.min(4) as f32) / 4.0;
-    f[7] = (fights_lost.min(4) as f32) / 4.0;
-    f[8] = if turned { 1.0 } else { 0.0 }; // railway turn => engineer
-    f[9] = (progress(g, owner, i) / 12.0).clamp(0.0, 1.0); // depth into enemy land
-    f[10] = if g.b.home[i] < 0 { 1.0 } else { 0.0 }; // shared centre
-    f[11] = if g.history.last().map(|h| h.to == node).unwrap_or(false) {
+    let i = node as usize;
+    let row = g.b.local_row(node) as f32; // 1 = own front .. 6 = own back, 0 = centre
+    let start_row = g.b.local_row(start) as f32;
+    let mut f = [0.0f32; NFEAT];
+    f[0] = 1.0;
+    f[1] = row / 6.0;
+    f[2] = if g.b.on_rail(node) { 1.0 } else { 0.0 };
+    f[3] = if g.b.nk[i] == NodeKind::Camp { 1.0 } else { 0.0 };
+    f[4] = (moves.min(8) as f32) / 8.0;
+    f[5] = if moves > 0 { 1.0 } else { 0.0 };
+    f[6] = (wins.min(4) as f32) / 4.0;
+    f[7] = (survived.min(4) as f32) / 4.0;
+    f[8] = if turned { 1.0 } else { 0.0 };
+    f[9] = (progress(g, owner, i) / 12.0).clamp(0.0, 1.0);
+    f[10] = if g.b.home[i] < 0 { 1.0 } else { 0.0 };
+    f[11] = if g.history.last().map(|h| h.to == node && h.player == owner).unwrap_or(false) {
         1.0
     } else {
         0.0
     };
-    f[12] = if last_ply > 0 {
+    f[12] = if moves > 0 {
         last_ply as f32 / g.ply.max(1) as f32
     } else {
         0.0
     };
-    f[13] = if g.b.nk[i] == NodeKind::Hq { 1.0 } else { 0.0 }; // frozen in HQ
-    f[14] = if row <= 1.5 { 1.0 } else { 0.0 }; // front line
-    f[15] = if row >= 5.0 { 1.0 } else { 0.0 }; // back two rows (mines/flag zone)
+    f[13] = if g.b.nk[i] == NodeKind::Hq { 1.0 } else { 0.0 };
+    f[14] = if row > 0.0 && row <= 1.5 { 1.0 } else { 0.0 };
+    f[15] = if row >= 5.0 { 1.0 } else { 0.0 };
+    f[16] = start_row / 6.0;
+    f[17] = if start_row >= 5.0 { 1.0 } else { 0.0 };
+    f[18] = if retreated { 1.0 } else { 0.0 };
+    f[19] = (max_prog / 12.0).clamp(0.0, 1.0);
+    f[20] = (visited_rows.count_ones() as f32) / 6.0;
+    f[21] = if visited_center { 1.0 } else { 0.0 };
+    f[22] = if max_prog > 6.0 { 1.0 } else { 0.0 };
+    f[23] = (last_dist / 8.0).min(1.0);
+    f[24] = if max_dist > 2.0 { 1.0 } else { 0.0 };
+    f[25] = (dir_changes.min(4) as f32) / 4.0;
+    f[26] = (recent.min(4) as f32) / 4.0;
+    f[27] = if moves > 0 {
+        first_ply as f32 / g.ply.max(1) as f32
+    } else {
+        0.0
+    };
+    f[28] = (visited_camps.min(4) as f32) / 4.0;
+    f[29] = (last_delta / 12.0).clamp(-1.0, 1.0);
+    f[30] = ((progress(g, owner, i) - progress(g, owner, start as usize)) / 12.0).clamp(-1.0, 1.0);
+    f[31] = (max_dist / 12.0).min(1.0);
     f
 }
 
