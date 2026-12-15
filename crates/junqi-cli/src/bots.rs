@@ -57,7 +57,9 @@ pub(crate) fn conceal_bot(seed: u64, strength: f32, depth: u32, samples: u32) ->
 /// files are produced by `junqi-cli train`; without them the ablation bots
 /// behave exactly like the plain engine.
 pub(crate) fn with_nets(mut b: PimcBot) -> PimcBot {
-    if let Ok(text) = std::fs::read_to_string("models/policy-default.txt") {
+    let policy_path =
+        std::env::var("JUNQI_POLICY").unwrap_or_else(|_| "models/policy-default.txt".into());
+    if let Ok(text) = std::fs::read_to_string(&policy_path) {
         if let Some(p) = MovePrior::load(&text) {
             b.prior = Some(Arc::new(p));
         }
@@ -506,6 +508,18 @@ pub(crate) fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
                         b.prior_topk = k.max(1);
                         return Box::new(b);
                     }
+                }
+                if let Some(x) = rest.strip_prefix("ph") {
+                    // Human-record move prior ablation. Same base engine as
+                    // `pimc2p<W>`; only the policy weights differ.
+                    let mut b = PimcBot::new(seed, w, 2, 4);
+                    if let Ok(text) = std::fs::read_to_string("models/policy-human.txt") {
+                        if let Some(p) = MovePrior::load(&text) {
+                            b.prior = Some(Arc::new(p));
+                        }
+                    }
+                    b.prior_w = x.parse().unwrap_or(150.0);
+                    return Box::new(b);
                 }
                 if let Some(x) = rest.strip_prefix('p') {
                     let mut b = with_nets(PimcBot::new(seed, w, 2, 4));

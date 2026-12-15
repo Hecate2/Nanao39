@@ -1422,3 +1422,96 @@ cargo build --release && cargo test --release   # 85 项测试（52 核心 + 31 
 ./target/release/junqi-cli team --a pimc4c2000 --b pimc --games 8 --seed 101 --vis dark
 ./target/release/junqi-cli team --a pimc --b pimc4c2000 --games 8 --seed 101 --vis dark
 ```
+
+## 本轮（2026-12）：人工棋谱提取、格式重放与走法先验实验（默认不变）
+
+### 1. 人工棋谱提取与可复现解析
+
+从已获授权的手机 App `com.cnvcs.junqi`（四国军棋 v1.58）本地棋谱目录提取
+`.sjq` 文件并离线解密，得到 1000 局四暗区棋谱文本。原始/解密棋谱、逆向
+脚本与抓取/分析结果保存在本机工作区但**不入库**（`data/human/sggame/`、
+`reverse/` 均有目录内 `.gitignore`；逆向细节文档也被根 `.gitignore` 忽略）。
+
+格式要点（详见 `crates/junqi-core/src/human.rs` 注释）：
+
+- 文本第 0 行 `cnvcssg1`，第 1 行元数据，随后 129 个初始布阵值，按 App 的
+  17×17 网格 `node = y*17 + x` 的 129 个合法点升序排列。
+- 棋子编码 `app_code = block*16 + app_type`；`block` 0..3 = 北/东/南/西；
+  `app_type` 1..12 与引擎棋子的映射为 `engine_code = 13 - app_type`
+  （1 司令→12 … 9 工兵→4，10 炸弹→3，11 地雷→2，12 军旗→1）。
+- 之后每行 10 个整数：常规着法为
+  `from,to,attacker,defender_or_0,result_or_0,hint,s0,s1,s2,s3`；
+  前五列全 0 为事件行。`s0..s3` 是四个 block 的状态标记，非 0 表示该 block
+  被淘汰/认输/超时，需在应用着法（或事件）后清除该 block 全部棋子。
+  `hint` 列在淘汰后会重编号，不能用来判断棋子归属。
+- 一个已确认的规则差异：`app_type=10`（炸弹）撞军旗时记录 `result=0`
+  （同归于尽但夺旗成功）；引擎 `piece::fight` 目前先判军旗返回
+  `FlagTaken`（炸弹存活）。两者只在 6 条着法上不同，重放器按记录结果处理。
+
+验证结果（`crates/junqi-core/src/human.rs` 的解析/重放测试 + `junqi-cli human`）：
+
+| 项目 | 数值 |
+| --- | --- |
+| `.sjq` 文件 | 1000（全部解密成功） |
+| 有完整走法 | 997 局（另 3 局只有头部+布阵，0 着法） |
+| 常规着法 | 156661（空目标移动 117733，战斗 38928） |
+| 事件行 | 1957 |
+| 布阵空位校验 | 997 局空位精确等于 20 行营格 + 9 九宫格；每色 25 子 |
+| 状态重放不匹配（源/目标/结果） | **0** |
+| 引擎 `Game::drive_game` 合法着法校验 | 156661/156661 通过（0 拒绝） |
+
+复现命令：
+
+```bash
+./target/release/junqi-cli human                     # 本地有棋谱目录时校验并统计
+./target/release/junqi-cli human --train-prior --epochs 30 --out models/policy-human.txt
+```
+
+### 2. 人工走法先验：拟合人类着法显著更好，但棋力未提升（默认关闭）
+
+新增 `crates/junqi-ai/src/human_move.rs`：用上面的引擎重放得到公开状态，按
+“己方走法 vs 其它合法走法”的 20 维 `move_features` 训练与 `train` 相同的
+线性条件 logit（`MovePrior`）。按文件名排序每 5 局留 1 局做测试（800 训练
+/ 200 测试），训练集共收集 125846 个非强制决策；测试集 30779 个决策（平均
+合法着法数 55.02，随机/均匀基线 top-1 约 0.018）。
+
+| 模型 | 测试集 top-1 | 测试集 log loss |
+| --- | --- | --- |
+| 自对弈先验 `models/policy-default.txt` | 0.0976 | 4.0678 |
+| 人工走法先验 `models/policy-human.txt` | **0.1318** | **3.4872** |
+| 均匀随机（按 1/55.02 估计） | ~0.018 | — |
+
+说明人工棋谱确实包含可学的公开特征信号；但拟合人类着法频率不等于变强。
+新增消融 bot `pimc2ph<W>`（与 `pimc2p<W>` 相同基础引擎，只把先验文件换成
+`models/policy-human.txt`，默认关闭），并支持 `JUNQI_POLICY` 覆盖
+`with_nets` 的模型路径。全部为两国暗棋成对局（未指定则 seed=4242，A 为
+`--a`）：
+
+| A / B | 局数 | 结果（A 胜-和-B 胜） | A 得分 | 备注 |
+| --- | --- | --- | --- | --- |
+| `pimc2ph150` / `greedy` | 200 | 159-20-21 | **0.85** | 同局面对自对弈先验 `pimc2p150` 为 0.69 |
+| `pimc2p150` / `greedy` | 200 | 117-43-40 | 0.69 | |
+| `pimc2` / `pimc2p150` | 200 | 115-31-54 | 0.65 | 有先验方（B）反而 0.35 |
+| `pimc2` / `pimc2ph150` | 200 | 89-68-43 | 0.62 | 人工先验方（B）0.38，仍不如无先验 |
+| `pimc2p150` / `pimc2hm`（旧布阵） | 200 | 130-24-46 | 0.71 | |
+| `pimc2ph150` / `pimc2hm`（旧布阵） | 200 | 113-53-34 | 0.70 | 与自对弈先验持平 |
+| `pimc2p150` / `pimc2ph150` | 300+300 | 126-402-72 | 0.545 | 两个种子（4242/777）均为 B 负，人工先验得分 0.455 |
+| 四国团队 `pimc2`(北南) / `pimc2ph150`(东西) | 30 | A 胜 8，B 胜 1，和 21 | B 0.383 | 四国团队不适用，和棋率也升高 |
+
+结论与默认决策：人工走法先验把留出人类着法 top-1 从 0.0976 提到 0.1318，
+对贪心对手明显优于自对弈先验；但对同门自对弈先验的直接成对局落后，对旧
+布阵持平，对无先验 `pimc2` 两者都不占优，四国团队反而明显变差（和棋激增）。
+因此**不把它设为默认，也不宣称棋力提升**；按本轮教训，历史默认保持不变，
+只保留可复现实验通道 `pimc2ph<W>` 与 `models/policy-human.txt`。下一步若要
+真正用人类数据增强，应优先尝试四国专用目标（如四国信念模型/布阵先验，
+按族系与地图留出验证），并继续用多族系成对局检验，而不是只看镜像或贪心。
+
+复现：
+
+```bash
+cargo build --release --workspace
+./target/release/junqi-cli human --train-prior --epochs 30 --out models/policy-human.txt
+./target/release/junqi-cli match --a pimc2ph150 --b greedy --map two --games 200 --seed 4242
+./target/release/junqi-cli match --a pimc2p150 --b pimc2ph150 --map two --games 300 --seed 4242
+./target/release/junqi-cli team --a pimc2 --b pimc2ph150 --games 30 --seed 900
+```

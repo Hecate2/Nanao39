@@ -522,3 +522,118 @@ mod tests {
         }
     }
 }
+
+/// Engine-side replay of a human record, used before extracting samples.
+///
+/// `before` is called for every move with the current game state, the actor
+/// seat (block) and the engine-local move, before the move is applied. This
+/// keeps memory flat while allowing feature collectors to inspect each
+/// decision exactly as the engine sees it.
+impl HumanRecord {
+    pub fn drive_game<F>(
+        &self,
+        g: &mut crate::Game,
+        mut before: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(&crate::Game, u8, crate::Mv),
+    {
+        use crate::game::Mv;
+        let map = app_node_map(&g.b)?;
+        let mut app_to_local = [u32::MAX; APP_NODES];
+        for (i, &(app, local)) in map.iter().enumerate() {
+            app_to_local[app as usize] = local;
+            let code = self.layout[i];
+            if code != 0 {
+                let blk = app_block(code);
+                g.force_place(blk, local, to_engine_code(code));
+            }
+        }
+        for (idx, act) in self.actions.iter().enumerate() {
+            match *act {
+                HumanAction::Event(status) => {
+                    for (blk, &s) in status.iter().enumerate() {
+                        if s != 0 {
+                            g.eliminate(blk as u8);
+                        }
+                    }
+                }
+                HumanAction::Move(ref m) => {
+                    let from = app_to_local[m.from as usize];
+                    let to = app_to_local[m.to as usize];
+                    if from == u32::MAX || to == u32::MAX {
+                        return Err(format!("action {}: invalid app node", idx));
+                    }
+                    let seat = app_block(m.attacker);
+                    let mv = Mv::new(from, to);
+                    g.turn = seat;
+                    if !g.is_legal(mv) {
+                        return Err(format!(
+                            "action {}: engine rejects move {} -> {} by seat {}",
+                            idx, m.from, m.to, seat
+                        ));
+                    }
+                    before(g, seat, mv);
+                    use crate::game::Reported;
+                    let def_flag = m.defender != 0 && app_type(m.defender) == 12;
+                    let rep = if m.defender == 0 {
+                        Reported::Auto
+                    } else if m.result == m.attacker {
+                        if def_flag { Reported::Flag } else { Reported::Win }
+                    } else if m.result == m.defender {
+                        Reported::Lose
+                    } else {
+                        Reported::Both
+                    };
+                    g.apply_reported(mv, rep)
+                        .map_err(|e| format!("action {}: {}", idx, e))?;
+                    if def_flag && rep == Reported::Both {
+                        g.eliminate(app_block(m.defender));
+                    }
+                    for (blk, &s) in m.status.iter().enumerate() {
+                        if s != 0 {
+                            g.eliminate(blk as u8);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod game_replay_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn engine_accepts_all_human_moves() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/human/sggame");
+        if !dir.exists() {
+            return;
+        }
+        let b = Arc::new(Board::new(MapKind::Four));
+        let mut entries: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("txt")).collect();
+        entries.sort();
+        let mut games = 0usize;
+        let mut moves = 0usize;
+        let mut errs = 0usize;
+        for path in entries {
+            let rec = HumanRecord::parse(&std::fs::read(&path).unwrap()).unwrap();
+            let mut g = crate::Game::with_seats(b.clone(), crate::Visibility::Dark, [true; 4]);
+            let r = rec.drive_game(&mut g, |_, _, _| { moves += 1; });
+            if let Err(e) = r {
+                errs += 1;
+                if errs <= 10 {
+                    println!("{}: {}", path.display(), e);
+                }
+            } else {
+                games += 1;
+            }
+        }
+        println!("engine games ok={} moves={} errs={}", games, moves, errs);
+        assert_eq!(errs, 0);
+    }
+}

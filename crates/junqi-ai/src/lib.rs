@@ -1,6 +1,7 @@
 pub mod arena;
 pub mod audit;
 pub mod belief;
+pub mod human_move;
 pub mod learn;
 pub mod bot;
 pub mod eval;
