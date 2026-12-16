@@ -28,6 +28,19 @@ fn with_belief(mut b: PimcBot) -> PimcBot {
             }
         }
     }
+    // The whole-board Transformer beats every per-piece model on the team map;
+    // the two-player map keeps the per-piece prior, where the board model loses
+    // head to head. Without the file the count balance stays on, because that
+    // is what recovers most of the same gain for a per-piece prior.
+    if let Ok(text) = std::fs::read_to_string("models/board-four.txt") {
+        if let Some(m) = junqi_ai::BoardModel::load(&text) {
+            b.board_four = Some(Arc::new(m));
+            b.belief_lr = 1.0;
+            b.belief_joint = false;
+        }
+    } else {
+        b.belief_joint = true;
+    }
     b
 }
 

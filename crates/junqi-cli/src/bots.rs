@@ -146,6 +146,16 @@ pub(crate) fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
             if let Some(m) = load_model("models/belief-mid.txt") {
                 b.model_four = Some(m);
             }
+            // Four-player only: the whole-board Transformer is stronger than
+            // any per-piece model on the team map (0.582 over 1600 d2s4 games;
+            // 0.543 over 480 canonical games) and it already coordinates
+            // identities across squares, so the per-seat count balance adds
+            // nothing on top of it (0.601 vs 0.6025). Without the file the
+            // per-piece prior keeps the balance, which was worth +0.048 there.
+            b.board_four = load_board(
+                &std::env::var("JUNQI_BOARD4").unwrap_or_else(|_| "models/board-four.txt".into()),
+            );
+            b.belief_joint = b.board_four.is_none();
             Box::new(b)
         }
         // Canonical settings with the candidate-set conditional belief models
@@ -415,6 +425,20 @@ pub(crate) fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
                 &std::env::var("JUNQI_BOARD4").unwrap_or_else(|_| "models/board-four.txt".into()),
             );
             b.belief_mix = 0.5;
+            b.belief_lr = 1.0;
+            Box::new(b)
+        }
+        // Same as `pimc2bo` but with the wider four-player board model
+        // (d=160, 900 games/epoch): offline it is better on every metric
+        // (top-1 0.4795 vs 0.4612, joint l1 3.067 vs 3.155) at twice the
+        // inference cost, so it needs its own A/B.
+        "pimc2bob" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            set_models(&mut b, 0.0);
+            b.board = load_board(
+                &std::env::var("JUNQI_BOARD").unwrap_or_else(|_| "models/board-two.txt".into()),
+            );
+            b.board_four = load_board("models/board-four-big.txt");
             b.belief_lr = 1.0;
             Box::new(b)
         }
