@@ -85,35 +85,18 @@ impl PimcBot {
         if self.belief_lr <= 0.0 {
             return None;
         }
-        // Board Transformer: it already reads every square at once, so its
-        // posterior is used directly instead of the per-piece model's rows.
+        // Two sources: the whole-board Transformer (if a map-matching file is
+        // loaded) and the per-piece model. `belief_mix` weights the per-piece
+        // posterior inside the combination, so 0 = board only, 1 = per-piece
+        // only, 0.5 = average. Either may be absent.
         let bm = if g.b.kind == MapKind::Four {
             self.board_four.as_deref().or(self.board.as_deref())
         } else {
             self.board.as_deref()
         };
-        if let Some(bm) = bm {
-            if bm.n != g.b.n {
-                return None; // model was trained for a different map
-            }
-            let p = bm.posterior(g, viewer);
-            let mut table = vec![1.0f32; g.b.n * NUM_CODES];
-            for i in 0..g.b.n {
-                let top = (1..NUM_CODES)
-                    .map(|c| p[i * NUM_CODES + c])
-                    .fold(0.0f32, f32::max);
-                if top < self.belief_conf {
-                    continue;
-                }
-                for c in 1..NUM_CODES {
-                    let w = 1.0 + self.belief_lr * (p[i * NUM_CODES + c] * 12.0 - 1.0);
-                    table[i * NUM_CODES + c] = w.max(0.05);
-                }
-            }
-            return Some(table);
-        }
-        let model = self.active_model(g)?;
-        if !model.trained {
+        let bp = bm.filter(|m| m.n == g.b.n).map(|m| m.posterior(g, viewer));
+        let model = self.active_model(g).filter(|m| m.trained);
+        if bp.is_none() && model.is_none() {
             return None;
         }
         let avail_all = [1u8; NUM_CODES];
@@ -130,20 +113,42 @@ impl PimcBot {
             if g.visible(viewer, i) != EMPTY {
                 continue;
             }
-            let f = features(g, g.owner[i], i as u32);
-            let p = if self.belief_cond {
-                let mask = candidate_mask(g, &f, i as u32);
-                model.posterior_mask(&f, mask)
-            } else {
-                model.posterior(&f, &avail_all)
-            };
-            rows.push(Posterior {
-                node: i,
-                owner: g.owner[i],
-                p,
-            });
+            let mut p = [0.0f32; NUM_CODES];
+            let mut have = false;
+            if let Some(bp) = &bp {
+                for c in 1..NUM_CODES {
+                    p[c] = bp[i * NUM_CODES + c] * (1.0 - self.belief_mix);
+                }
+                have = true;
+            }
+            if let Some(model) = model {
+                let f = features(g, g.owner[i], i as u32);
+                let pm = if self.belief_cond {
+                    let mask = candidate_mask(g, &f, i as u32);
+                    model.posterior_mask(&f, mask)
+                } else {
+                    model.posterior(&f, &avail_all)
+                };
+                let w = if have { self.belief_mix } else { 1.0 };
+                for c in 1..NUM_CODES {
+                    p[c] += pm[c] * w;
+                }
+                have = true;
+            }
+            if have {
+                rows.push(Posterior {
+                    node: i,
+                    owner: g.owner[i],
+                    p,
+                });
+            }
         }
-        if self.belief_joint {
+        // Four-player only: with four seats and big pools the "two squares both
+        // look like the commander" conflict is what costs the sampler, and the
+        // correction measured +0.048 over 1600 team games. On the two-player
+        // map the same pass measured 0.494, i.e. slightly negative, so it stays
+        // off there.
+        if self.belief_joint && g.b.kind == MapKind::Four {
             balance_counts(g, viewer, &mut rows);
         }
         let mut table = vec![1.0f32; g.b.n * NUM_CODES];

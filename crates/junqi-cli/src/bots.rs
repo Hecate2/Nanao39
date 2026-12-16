@@ -167,6 +167,39 @@ pub(crate) fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
             b.belief_cond = true;
             Box::new(b)
         }
+        // Canonical shell, board prior plus the four-player count balancing:
+        // the deployment candidate for the team map.
+        "pimc_boj" => {
+            let mut b = PimcBot::new(seed, w, 3, 8);
+            b.depth_four = 3;
+            b.samples_four = 4;
+            b.belief_guard = DEFAULT_BELIEF_GUARD;
+            b.board = load_board(
+                &std::env::var("JUNQI_BOARD").unwrap_or_else(|_| "models/board-two.txt".into()),
+            );
+            b.board_four = load_board(
+                &std::env::var("JUNQI_BOARD4").unwrap_or_else(|_| "models/board-four.txt".into()),
+            );
+            b.belief_joint = true;
+            b.belief_lr = 1.0;
+            Box::new(b)
+        }
+        // Canonical default shell with joint count balancing on top. The
+        // per-piece model reads one square at a time, so `balance_counts`
+        // enforces each seat's remaining pool afterwards; in four-player team
+        // games (d2s4 shell) that alone was 0.548 over 1600 games.
+        "pimc_j" => {
+            let mut b = PimcBot::new(seed, w, 3, 8);
+            b.depth_four = 3;
+            b.samples_four = 4;
+            b.belief_guard = DEFAULT_BELIEF_GUARD;
+            set_models(&mut b, 1.0);
+            if let Some(m) = load_model("models/belief-mid.txt") {
+                b.model_four = Some(m);
+            }
+            b.belief_joint = true;
+            Box::new(b)
+        }
         // Sampling-ablation variant: canonical settings, but each sample's
         // score is clamped to ±cap before averaging (default off).
         k if k.starts_with("pimc4c") => {
@@ -359,6 +392,94 @@ pub(crate) fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
                 b.model_four = Some(m);
             }
             b.belief_cond = true;
+            Box::new(b)
+        }
+        // Blend of the two priors: half board Transformer, half conditional
+        // per-piece model. The board model wins the joint-count metrics, the
+        // conditional one wins the head-to-head match, so average their
+        // posteriors and let the search judge the combination.
+        "pimc2bom" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            set_models(&mut b, 0.0);
+            if let Some(m) = load_model("models/belief-cond-two.txt") {
+                b.model = Some(m);
+            }
+            if let Some(m) = load_model("models/belief-cond.txt") {
+                b.model_four = Some(m);
+            }
+            b.belief_cond = true;
+            b.board = load_board(
+                &std::env::var("JUNQI_BOARD").unwrap_or_else(|_| "models/board-two.txt".into()),
+            );
+            b.board_four = load_board(
+                &std::env::var("JUNQI_BOARD4").unwrap_or_else(|_| "models/board-four.txt".into()),
+            );
+            b.belief_mix = 0.5;
+            b.belief_lr = 1.0;
+            Box::new(b)
+        }
+        // Board prior plus the four-player count balancing. The board model
+        // reads the whole board, but its per-square marginals can still put
+        // two squares on the same code; `belief_joint` is the cheap fix that
+        // was worth +0.048 on top of the per-piece model.
+        "pimc2boj" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            set_models(&mut b, 0.0);
+            b.board = load_board(
+                &std::env::var("JUNQI_BOARD").unwrap_or_else(|_| "models/board-two.txt".into()),
+            );
+            b.board_four = load_board(
+                &std::env::var("JUNQI_BOARD4").unwrap_or_else(|_| "models/board-four.txt".into()),
+            );
+            b.belief_joint = true;
+            b.belief_lr = 1.0;
+            Box::new(b)
+        }
+        // Same as `pimc2bo` with a weaker prior (belief_lr 0.5). The board
+        // posterior is much sharper than the per-piece one (NLL 1.16 vs 1.68),
+        // so the same linear blend may be over-applied. Ablation only.
+        "pimc2bos" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            set_models(&mut b, 0.0);
+            b.board = load_board(
+                &std::env::var("JUNQI_BOARD").unwrap_or_else(|_| "models/board-two.txt".into()),
+            );
+            b.board_four = load_board(
+                &std::env::var("JUNQI_BOARD4").unwrap_or_else(|_| "models/board-four.txt".into()),
+            );
+            b.belief_lr = 0.5;
+            Box::new(b)
+        }
+        // Same as `pimc2bo` with a stronger prior (belief_lr 1.5): the board
+        // posterior is better calibrated than the per-piece one, so the
+        // shrinkage toward uniform may be costing reads. Ablation only.
+        "pimc2bol" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            set_models(&mut b, 0.0);
+            b.board = load_board(
+                &std::env::var("JUNQI_BOARD").unwrap_or_else(|_| "models/board-two.txt".into()),
+            );
+            b.board_four = load_board(
+                &std::env::var("JUNQI_BOARD4").unwrap_or_else(|_| "models/board-four.txt".into()),
+            );
+            b.belief_lr = 1.5;
+            Box::new(b)
+        }
+        // Canonical default shell (d3s8 / d3s4, guard 128) with the board
+        // Transformer prior instead of the per-piece model. This is the bot
+        // that decides whether the board model replaces `pimc_cnd` by default.
+        "pimc_bo" => {
+            let mut b = PimcBot::new(seed, w, 3, 8);
+            b.depth_four = 3;
+            b.samples_four = 4;
+            b.belief_guard = DEFAULT_BELIEF_GUARD;
+            b.board = load_board(
+                &std::env::var("JUNQI_BOARD").unwrap_or_else(|_| "models/board-two.txt".into()),
+            );
+            b.board_four = load_board(
+                &std::env::var("JUNQI_BOARD4").unwrap_or_else(|_| "models/board-four.txt".into()),
+            );
+            b.belief_lr = 1.0;
             Box::new(b)
         }
         // Whole-board Transformer prior (DeepJunqi-style). Same d2s4 shell as

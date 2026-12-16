@@ -100,6 +100,11 @@ pub struct PimcBot {
     /// `board` when absent, and the model is rejected if its token count does
     /// not match the map, so a two-player file can never leak into a team game.
     pub board_four: Option<Arc<crate::board_model::BoardModel>>,
+    /// How much of the per-piece posterior to mix into the board posterior
+    /// (0 = board only, 1 = per-piece only). On the two-player map the board
+    /// model loses to the conditional per-piece model head to head, so the
+    /// blend is the interesting middle there.
+    pub belief_mix: f32,
     /// Strength of the learned prior (0 = ignore it; 1.0 is the default).
     pub belief_lr: f32,
     /// Evaluate the belief model as a conditional softmax over the piece's
@@ -241,6 +246,7 @@ impl PimcBot {
             model_four: None,
             board: None,
             board_four: None,
+            belief_mix: 0.0,
             belief_lr: 1.0,
             belief_cond: false,
             belief_joint: false,
