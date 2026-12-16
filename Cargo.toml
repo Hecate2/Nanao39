@@ -5,6 +5,7 @@ members = [
     "crates/junqi-ai",
     "crates/junqi-cli",
     "crates/junqi-server",
+    "crates/junqi-burn",
 ]
 
 [profile.release]

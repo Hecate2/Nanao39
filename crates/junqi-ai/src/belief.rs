@@ -18,8 +18,8 @@ use crate::eval::progress;
 
 /// Number of features fed to the belief model.
 pub const NFEAT: usize = 48;
-/// Maximum hidden width accepted by the one-hidden-layer model.
-pub const MAX_HIDDEN: usize = 64;
+/// Maximum hidden width accepted by the MLP models.
+pub const MAX_HIDDEN: usize = 512;
 
 fn manhattan(g: &Game, a: u32, b: u32) -> f32 {
     let (ax, ay) = (g.b.x[a as usize] as i32, g.b.y[a as usize] as i32);
@@ -290,19 +290,25 @@ pub fn features(g: &Game, owner: u8, node: u32) -> [f32; NFEAT] {
     f
 }
 
-/// Linear or one-hidden-layer multinomial logistic model over the piece codes.
+/// Linear, one-hidden-layer, or two-hidden-layer multinomial logistic model
+/// over the piece codes.
 ///
 /// Linear (`hidden == 0`): `w[code * NFEAT + k]`.
-/// MLP (`hidden > 0`): leaky-ReLU hidden layer `w1[j * NFEAT + k]`, `b1[j]`,
-/// output `w2[c * hidden + j]`, `b2[c]`.
+/// One hidden layer (`hidden > 0, hidden2 == 0`): leaky-ReLU hidden layer
+/// `w1[j * NFEAT + k]`, `b1[j]`, output `w2[c * hidden + j]`, `b2[c]`.
+/// Two hidden layers (`hidden2 > 0`): ReLU layers `w1/b1`, `w2/b2`, then
+/// output `w3[c * hidden2 + j]`, `b3[c]`.
 #[derive(Clone)]
 pub struct BeliefModel {
     pub w: Vec<f32>,
     pub hidden: usize,
+    pub hidden2: usize,
     pub w1: Vec<f32>,
     pub b1: Vec<f32>,
     pub w2: Vec<f32>,
     pub b2: Vec<f32>,
+    pub w3: Vec<f32>,
+    pub b3: Vec<f32>,
     pub trained: bool,
 }
 
@@ -311,10 +317,13 @@ impl BeliefModel {
         BeliefModel {
             w: vec![0.0; NUM_CODES * NFEAT],
             hidden: 0,
+            hidden2: 0,
             w1: Vec::new(),
             b1: Vec::new(),
             w2: Vec::new(),
             b2: Vec::new(),
+            w3: Vec::new(),
+            b3: Vec::new(),
             trained: false,
         }
     }
@@ -332,10 +341,13 @@ impl BeliefModel {
         BeliefModel {
             w: Vec::new(),
             hidden: h,
+            hidden2: 0,
             w1,
             b1,
             w2,
             b2,
+            w3: Vec::new(),
+            b3: Vec::new(),
             trained: false,
         }
     }
@@ -343,8 +355,15 @@ impl BeliefModel {
     pub fn num_weights(&self) -> usize {
         if self.hidden == 0 {
             self.w.len()
-        } else {
+        } else if self.hidden2 == 0 {
             self.w1.len() + self.b1.len() + self.w2.len() + self.b2.len()
+        } else {
+            self.w1.len()
+                + self.b1.len()
+                + self.w2.len()
+                + self.b2.len()
+                + self.w3.len()
+                + self.b3.len()
         }
     }
 
@@ -364,6 +383,35 @@ impl BeliefModel {
         }
         let h = self.hidden.min(MAX_HIDDEN);
         let mut act = [0.0f32; MAX_HIDDEN];
+        if self.hidden2 > 0 {
+            let h2 = self.hidden2.min(MAX_HIDDEN);
+            for j in 0..h {
+                let base = j * NFEAT;
+                let mut s = self.b1[j];
+                for k in 0..NFEAT {
+                    s += self.w1[base + k] * f[k];
+                }
+                act[j] = s.max(0.0);
+            }
+            let mut act2 = [0.0f32; MAX_HIDDEN];
+            for j in 0..h2 {
+                let base = j * h;
+                let mut s = self.b2[j];
+                for i in 0..h {
+                    s += self.w2[base + i] * act[i];
+                }
+                act2[j] = s.max(0.0);
+            }
+            for c in 1..NUM_CODES {
+                let base = c * h2;
+                let mut s = self.b3[c];
+                for j in 0..h2 {
+                    s += self.w3[base + j] * act2[j];
+                }
+                out[c] = s;
+            }
+            return out;
+        }
         for j in 0..h {
             let base = j * NFEAT;
             let mut s = self.b1[j];
@@ -417,7 +465,8 @@ impl BeliefModel {
     }
 
     /// Serialize weights as whitespace-separated floats.
-    /// Linear: first token 1; MLP: first tokens `2 <hidden>`.
+    /// Linear: `1`; one hidden layer: `2 <hidden>`; two hidden layers:
+    /// `3 <hidden> <hidden2>`.
     pub fn save(&self) -> String {
         let mut s = String::new();
         if self.hidden == 0 {
@@ -425,9 +474,16 @@ impl BeliefModel {
             for &w in &self.w {
                 s.push_str(&format!("{:.5} ", w));
             }
-        } else {
+        } else if self.hidden2 == 0 {
             s.push_str(&format!("2 {} ", self.hidden));
             for v in [&self.w1, &self.b1, &self.w2, &self.b2] {
+                for &w in v.iter() {
+                    s.push_str(&format!("{:.5} ", w));
+                }
+            }
+        } else {
+            s.push_str(&format!("3 {} {} ", self.hidden, self.hidden2));
+            for v in [&self.w1, &self.b1, &self.w2, &self.b2, &self.w3, &self.b3] {
                 for &w in v.iter() {
                     s.push_str(&format!("{:.5} ", w));
                 }
@@ -449,10 +505,13 @@ impl BeliefModel {
             return Some(BeliefModel {
                 w: nums[1..].to_vec(),
                 hidden: 0,
+                hidden2: 0,
                 w1: Vec::new(),
                 b1: Vec::new(),
                 w2: Vec::new(),
                 b2: Vec::new(),
+                w3: Vec::new(),
+                b3: Vec::new(),
                 trained: true,
             });
         }
@@ -477,10 +536,54 @@ impl BeliefModel {
             return Some(BeliefModel {
                 w: Vec::new(),
                 hidden,
+                hidden2: 0,
                 w1,
                 b1,
                 w2,
                 b2,
+                w3: Vec::new(),
+                b3: Vec::new(),
+                trained: true,
+            });
+        }
+        if nums[0] == 3.0 && nums.len() >= 3 {
+            let hidden = nums[1] as usize;
+            let hidden2 = nums[2] as usize;
+            if hidden == 0
+                || hidden2 == 0
+                || hidden > MAX_HIDDEN
+                || hidden2 > MAX_HIDDEN
+            {
+                return None;
+            }
+            let n1 = hidden * NFEAT;
+            let n2 = hidden2 * hidden;
+            let n3 = NUM_CODES * hidden2;
+            if nums.len() != 3 + n1 + hidden + n2 + hidden2 + n3 + NUM_CODES {
+                return None;
+            }
+            let mut at = 3;
+            let w1 = nums[at..at + n1].to_vec();
+            at += n1;
+            let b1 = nums[at..at + hidden].to_vec();
+            at += hidden;
+            let w2 = nums[at..at + n2].to_vec();
+            at += n2;
+            let b2 = nums[at..at + hidden2].to_vec();
+            at += hidden2;
+            let w3 = nums[at..at + n3].to_vec();
+            at += n3;
+            let b3 = nums[at..at + NUM_CODES].to_vec();
+            return Some(BeliefModel {
+                w: Vec::new(),
+                hidden,
+                hidden2,
+                w1,
+                b1,
+                w2,
+                b2,
+                w3,
+                b3,
                 trained: true,
             });
         }
@@ -490,6 +593,9 @@ impl BeliefModel {
     /// One SGD step on a batch of labeled samples. Returns mean loss.
     /// `labels` holds the true code (1..NUM_CODES) for each sample.
     pub fn train_step(&mut self, xs: &[[f32; NFEAT]], labels: &[u8], lr: f32) -> f32 {
+        if self.hidden2 > 0 {
+            return self.train_step_mlp2(xs, labels, lr);
+        }
         if self.hidden > 0 {
             return self.train_step_mlp(xs, labels, lr);
         }
@@ -595,6 +701,100 @@ impl BeliefModel {
         self.trained = true;
         loss / n as f32
     }
+
+    fn train_step_mlp2(&mut self, xs: &[[f32; NFEAT]], labels: &[u8], lr: f32) -> f32 {
+        let mut loss = 0.0f32;
+        let n = xs.len().min(labels.len()).max(1);
+        let scale = lr / n as f32;
+        let h = self.hidden.min(MAX_HIDDEN);
+        let h2 = self.hidden2.min(MAX_HIDDEN);
+        let mut act1 = [0.0f32; MAX_HIDDEN];
+        let mut act2 = [0.0f32; MAX_HIDDEN];
+        let mut dh1 = [0.0f32; MAX_HIDDEN];
+        let mut dh2 = [0.0f32; MAX_HIDDEN];
+        for (f, &label) in xs.iter().zip(labels.iter()) {
+            if label == 0 || label as usize >= NUM_CODES {
+                continue;
+            }
+            for j in 0..h {
+                let base = j * NFEAT;
+                let mut s = self.b1[j];
+                for k in 0..NFEAT {
+                    s += self.w1[base + k] * f[k];
+                }
+                act1[j] = s.max(0.0);
+            }
+            for j in 0..h2 {
+                let base = j * h;
+                let mut s = self.b2[j];
+                for i in 0..h {
+                    s += self.w2[base + i] * act1[i];
+                }
+                act2[j] = s.max(0.0);
+            }
+            let mut logits = [0.0f32; NUM_CODES];
+            let mut maxl = f32::NEG_INFINITY;
+            for c in 1..NUM_CODES {
+                let base = c * h2;
+                let mut s = self.b3[c];
+                for j in 0..h2 {
+                    s += self.w3[base + j] * act2[j];
+                }
+                logits[c] = s;
+                maxl = maxl.max(s);
+            }
+            let mut sum = 0.0f32;
+            let mut probs = [0.0f32; NUM_CODES];
+            for c in 1..NUM_CODES {
+                probs[c] = (logits[c] - maxl).exp();
+                sum += probs[c];
+            }
+            for c in 1..NUM_CODES {
+                probs[c] /= sum;
+            }
+            loss -= (probs[label as usize] + 1e-9).ln();
+            for j in 0..h2 {
+                dh2[j] = 0.0;
+            }
+            for c in 1..NUM_CODES {
+                let d = probs[c] - if c == label as usize { 1.0 } else { 0.0 };
+                self.b3[c] -= scale * d;
+                let base = c * h2;
+                for j in 0..h2 {
+                    let wj = self.w3[base + j];
+                    dh2[j] += wj * d;
+                    self.w3[base + j] = wj - scale * d * act2[j];
+                }
+            }
+            for j in 0..h {
+                dh1[j] = 0.0;
+            }
+            for j in 0..h2 {
+                // ReLU derivative; act2 is zero at the kink, matching logits.
+                let d = if act2[j] > 0.0 { dh2[j] } else { 0.0 };
+                if d != 0.0 {
+                    self.b2[j] -= scale * d;
+                    let base = j * h;
+                    for i in 0..h {
+                        dh1[i] += self.w2[base + i] * d;
+                        self.w2[base + i] -= scale * d * act1[i];
+                    }
+                }
+            }
+            for j in 0..h {
+                let d = if act1[j] > 0.0 { dh1[j] } else { 0.0 };
+                if d != 0.0 {
+                    self.b1[j] -= scale * d;
+                    let base = j * NFEAT;
+                    for k in 0..NFEAT {
+                        self.w1[base + k] -= scale * d * f[k];
+                    }
+                }
+            }
+        }
+        self.trained = true;
+        loss / n as f32
+    }
 }
 
 /// A collected training sample: features from public signals + true code.
@@ -674,6 +874,49 @@ mod tests {
         let avail = [0u8, 1, 3, 2, 3, 3, 3, 2, 2, 2, 2, 1, 1];
         let p = m.posterior(&f, &avail);
         assert!(p[ENG as usize] > p[CIC as usize], "learned turn=>engineer");
+    }
+
+    #[test]
+    fn two_layer_save_load_and_learn() {
+        let m = BeliefModel {
+            w: Vec::new(),
+            hidden: 8,
+            hidden2: 6,
+            w1: (0..8 * NFEAT).map(|i| ((i % 7) as f32 - 3.0) * 0.05).collect(),
+            b1: vec![0.1; 8],
+            w2: (0..6 * 8).map(|i| ((i % 5) as f32 - 2.0) * 0.04).collect(),
+            b2: vec![-0.1; 6],
+            w3: vec![0.0; NUM_CODES * 6],
+            b3: vec![0.0; NUM_CODES],
+            trained: true,
+        };
+        let text = m.save();
+        let mut m2 = BeliefModel::load(&text).expect("two-layer roundtrip");
+        let f = [0.1f32; NFEAT];
+        let avail = [1u8; NUM_CODES];
+        let p = m.posterior(&f, &avail);
+        let p2 = m2.posterior(&f, &avail);
+        for c in 0..NUM_CODES {
+            assert!((p[c] - p2[c]).abs() < 1e-4);
+        }
+        let mut xs = Vec::new();
+        let mut ys = Vec::new();
+        for _ in 0..100 {
+            let mut f = [0.0f32; NFEAT];
+            f[0] = 1.0;
+            f[8] = 1.0;
+            xs.push(f);
+            ys.push(ENG);
+        }
+        for _ in 0..150 {
+            m2.train_step(&xs, &ys, 0.5);
+        }
+        let mut g = [0.0f32; NFEAT];
+        g[0] = 1.0;
+        g[8] = 1.0;
+        let p = m2.posterior(&g, &avail);
+        assert!(p[ENG as usize] > p[CIC as usize], "two-layer trains");
+        assert!(m2.hidden2 == 6);
     }
 
     #[test]

@@ -1,0 +1,9 @@
+[package]
+name = "junqi-burn"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+junqi-core = { path = "../junqi-core" }
+junqi-ai = { path = "../junqi-ai" }
+burn = { version = "0.20.1", features = ["wgpu", "ndarray", "autodiff", "simd"] }
