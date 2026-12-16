@@ -72,6 +72,16 @@ pub(crate) fn with_nets(mut b: PimcBot) -> PimcBot {
     b
 }
 
+pub(crate) fn human_belief_guard_bot(seed: u64, guard: f32) -> Box<dyn Bot> {
+    let mut b = PimcBot::new(seed, Weights::default(), 2, 4);
+    set_models(&mut b, 1.0);
+    if let Some(m) = load_model("models/belief-human.txt") {
+        b.model_four = Some(m);
+    }
+    b.belief_guard = guard;
+    Box::new(b)
+}
+
 pub(crate) fn model_guard_bot(seed: u64, guard: f32) -> Box<dyn Bot> {
     let mut b = PimcBot::new(seed, Weights::default(), 2, 4);
     set_models(&mut b, 1.0);
@@ -300,6 +310,18 @@ pub(crate) fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
             Box::new(b)
         }
         "pimc2b" => model_bot(seed, 1.0, 0.0, 2, 4),
+        "pimc2bh" => human_belief_guard_bot(seed, 128.0),
+        "pimc_hb" => {
+            let mut b = PimcBot::new(seed, w, 3, 8);
+            b.depth_four = 3;
+            b.samples_four = 4;
+            b.belief_guard = DEFAULT_BELIEF_GUARD;
+            set_models(&mut b, 1.0);
+            if let Some(m) = load_model("models/belief-human.txt") {
+                b.model_four = Some(m);
+            }
+            Box::new(b)
+        }
         "pimc2ba" => {
             let mut b = PimcBot::new(seed, w, 2, 4);
             set_models(&mut b, 1.0);

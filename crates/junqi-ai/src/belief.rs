@@ -603,13 +603,9 @@ pub struct Sample {
     pub label: u8,
 }
 
-/// Collect labeled samples from one finished game. For every piece that is
-/// still on the board at the end, its true identity is known to the engine;
-/// features are the public signals available at that moment.
-pub fn collect_samples(g: &Game, out: &mut Vec<Sample>) {
-    if g.status == Status::Playing {
-        return;
-    }
+/// Collect labeled samples for every piece currently on the board. Features
+/// use only public move history; the label is the true piece code.
+pub fn collect_present_samples(g: &Game, out: &mut Vec<Sample>) {
     for p in 0..4u8 {
         if !g.seats[p as usize] {
             continue;
@@ -628,6 +624,16 @@ pub fn collect_samples(g: &Game, out: &mut Vec<Sample>) {
             });
         }
     }
+}
+
+/// Collect labeled samples from one finished game. For every piece that is
+/// still on the board at the end, its true identity is known to the engine;
+/// features are the public signals available at that moment.
+pub fn collect_samples(g: &Game, out: &mut Vec<Sample>) {
+    if g.status == Status::Playing {
+        return;
+    }
+    collect_present_samples(g, out);
 }
 
 #[cfg(test)]
