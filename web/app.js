@@ -265,29 +265,28 @@ function displayPieces(st) {
   return pieces;
 }
 
-/** One piece square. Unknown pieces stay blank unless the player marked them;
- *  revealed pieces use the seat colour with white text; marks use amber on dark. */
+/** One piece square. Every piece is filled with its seat colour. Hidden pieces
+ *  stay blank unless the player marked them; revealed pieces use white text
+ *  and marks use yellow text on the same seat background. */
 function pieceBody(x, y, p, mark) {
   const color = SEAT_COLOR[p.o] || "#64748b";
   const hidden = !p.c;
+  const base = `<rect x="${x - 19}" y="${y - 19}" width="38" height="38" rx="8" fill="${color}" stroke="#fff" stroke-width="2"/>`;
   if (hidden && mark) {
     const text = String(mark.t || "").slice(0, 12);
     const fs = markFontSize(text, mark.s);
-    return `<title>${escapeXml(text)}</title>
-      <rect x="${x - 19}" y="${y - 19}" width="38" height="38" rx="8" fill="#111827" stroke="${color}" stroke-width="2.5"/>
-      <rect x="${x - 15.5}" y="${y - 15.5}" width="31" height="31" rx="5" fill="none" stroke="#f59e0b" stroke-width="1.2" stroke-dasharray="3 2"/>
+    return `<title>${escapeXml(text)}</title>${base}
+      <rect x="${x - 16}" y="${y - 16}" width="32" height="32" rx="5" fill="none" stroke="#fde047" stroke-width="1.2" stroke-dasharray="3 2"/>
       <text x="${x}" y="${y + fs * 0.36}" font-size="${fs}" font-weight="800" text-anchor="middle"
-        fill="#fde047" font-family="inherit">${escapeXml(text)}</text>`;
+        fill="#fde047" stroke="#111827" stroke-width="0.7" paint-order="stroke" font-family="inherit">${escapeXml(text)}</text>`;
   }
-  if (hidden) {
-    return `<rect x="${x - 19}" y="${y - 19}" width="38" height="38" rx="8" fill="#d1d5db" stroke="${color}" stroke-width="2.5"/>`;
-  }
+  if (hidden) return base;
   const text = pieceLabel(p.c);
   const fs = Math.max(5, Math.min(
     labelSize(text),
     32 / Math.max(0.6, emWidth(text))
   ));
-  return `<rect x="${x - 19}" y="${y - 19}" width="38" height="38" rx="8" fill="${color}" stroke="#fff" stroke-width="2"/>
+  return `${base}
     <text x="${x}" y="${y + fs * 0.36}" font-size="${fs}" font-weight="700" text-anchor="middle"
       fill="#fff" font-family="inherit">${escapeXml(text)}</text>`;
 }
