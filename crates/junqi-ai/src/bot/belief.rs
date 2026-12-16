@@ -82,8 +82,38 @@ impl PimcBot {
     /// the model posterior becomes a weight, flattened by `belief_lr` and
     /// blended toward 1.0 so it biases rather than dictates the sample.
     fn prior_table(&self, g: &Game, viewer: u8) -> Option<Vec<f32>> {
+        if self.belief_lr <= 0.0 {
+            return None;
+        }
+        // Board Transformer: it already reads every square at once, so its
+        // posterior is used directly instead of the per-piece model's rows.
+        let bm = if g.b.kind == MapKind::Four {
+            self.board_four.as_deref().or(self.board.as_deref())
+        } else {
+            self.board.as_deref()
+        };
+        if let Some(bm) = bm {
+            if bm.n != g.b.n {
+                return None; // model was trained for a different map
+            }
+            let p = bm.posterior(g, viewer);
+            let mut table = vec![1.0f32; g.b.n * NUM_CODES];
+            for i in 0..g.b.n {
+                let top = (1..NUM_CODES)
+                    .map(|c| p[i * NUM_CODES + c])
+                    .fold(0.0f32, f32::max);
+                if top < self.belief_conf {
+                    continue;
+                }
+                for c in 1..NUM_CODES {
+                    let w = 1.0 + self.belief_lr * (p[i * NUM_CODES + c] * 12.0 - 1.0);
+                    table[i * NUM_CODES + c] = w.max(0.05);
+                }
+            }
+            return Some(table);
+        }
         let model = self.active_model(g)?;
-        if !model.trained || self.belief_lr <= 0.0 {
+        if !model.trained {
             return None;
         }
         let avail_all = [1u8; NUM_CODES];

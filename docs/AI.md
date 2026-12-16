@@ -1948,3 +1948,79 @@ guard=1、d2s4）：
 （同一席位各兵种期望计数误差）——这才是整盘模型应该赢的地方；③ 导回 Rust 推理
 并测量强度（当前只有训练与离线指标）。下一阶段先做 ②③，若整盘模型在联合指标
 上明显更好，再替换 `belief_cond` 的采样先验。
+
+## 本轮（2026-12）：联合指标、导出到 Rust、训练/编译速度
+
+### 联合计数才是整盘模型该赢的指标
+
+逐子 top-1 只衡量“单格猜得准不准”，而搜索真正需要的是**一整组身份能装进每个
+席位剩下的棋子池**。`board` 现在同时报三组联合指标（每个样本、每个席位：
+`l1 = Σ_c |E[c] − T[c]|`，`over` 只算多认领的部分，`recall` 是落在真实兵种上的
+期望质量），并用与 bot 里 `balance_counts` 相同的 IPF 再算一遍“`bal`”列。
+
+两国地图，同一批留出局面（2400 个，d1s2 自对弈），4 层 d=128、6 个 epoch：
+
+| 模型 | top-1 | NLL | l1 | over | recall | bal l1 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 逐子 MLP（`belief-cond-two`）+ 候选集 | 0.4669 | 1.675 | 3.734 | 1.867 | 0.768 | 3.592 |
+| 整盘 Transformer（4 层 d=128） | **0.4986** | **1.158** | **3.339** | **1.670** | **0.785** | **3.202** |
+
+整盘模型在**所有**指标上都更好：top-1 +3.2 个百分点，联合 `l1` 低约 11%
+（3.20 vs 3.59，已加同样的计数再平衡）。这正是 DeepJunqi 的论点：单格 top-1
+只是副产品，联合一致性才是整盘注意力的价值。注意这是**各自一次训练**的对比，
+且与上一节 0.5027/0.5108 不是同一个留出集，只能同轮内横比。
+
+### 导出到 Rust 并在搜索里用起来
+
+`board --save PATH` 把训练好的网络写成扁平文本（`junqi_ai::BoardModel` 读），
+写完立刻用**同一个文件**在 Burn 里跑一遍前向、再用纯 Rust 实现跑一遍，
+`max |burn − rust| = 0.0001` 才放行（`--save` 自带断言，不一致直接 panic）。
+纯 Rust 前向写在 `crates/junqi-ai/src/board_model.rs`，bot 侧新增
+`PimcBot::board`：有它时 `prior_table` 直接用整盘后验，没有时仍走逐子模型。
+
+这一步踩到三个 Burn 实现细节，全部靠上面的断言暴露：
+
+1. `Linear` 权重是 `[d_input, d_output]`，所以 13 类信念头的每一“类”是**跨步**
+   取的。按 `[13, d]` 索引会让每个 code 都错位，但前几个数看起来又是对的。
+2. **post-norm 层的残差加在归一化后的张量上**：Burn 的 `TransformerEncoderLayer`
+   在 `norm_first = false` 时执行 `x = norm_1(x)`，然后 `x = x + ff(x)`，
+   而不是教科书式的 `x = x + ff(norm_1(x))`。
+3. GELU 用的是**精确 erf 版**（`0.5x(1+erf(x/√2))`），不是 tanh 近似。
+
+导出文件 `models/board-two.txt` 约 5 MB（4 层 d=128），已在 `.gitignore` 里：
+它可由 `board` 命令完全复现，没必要进仓库。
+
+### 训练速度：瓶颈在 GPU 前向，不在数据
+
+- 数据生成改成**按对局分片并行**（每局独立种子，拼接顺序仍按对局号，结果可复现）：
+  1200 局/epoch 只要 **0.1–0.2 s**。之前的“每 1000 局面约 1 秒”估计是错的——
+  那时的 9 s/epoch 几乎全是 GPU 训练，不是数据。
+- 12000 个样本、4 层 d=128：batch 32 = 7.8 s，batch 128 = **6.4 s**，batch 256
+  没有再快；即约 0.45 ms/样本、有效算力约 400 GFLOPS（M4 Pro 20 核 GPU，wgpu）。
+- 每步 `loss.into_data()` 会强制一次设备同步，改成每 10 步读一次。
+- CPU 后端（NdArray）同配置要 88 s/epoch，比 GPU 慢 14 倍，可以彻底排除。
+
+### 编译速度：单 codegen unit 是元凶
+
+workspace 的 `release` 是 `lto = "thin"` + `codegen-units = 1`，而 `junqi-burn`
+的每个 bin 都要把整个 Burn 图单态化进一个 CU：每次改动 rustc 只占 1 个核、要
+**180 s**。给这个包单独放开 codegen unit 后（`[profile.release.package.junqi-burn]
+codegen-units = 16`，Burn 的 rlib 不失效、不用重编）：
+
+| 目标 | 之前 | 现在 |
+| --- | --- | --- |
+| `board`（含 junqi-ai 改动） | ~180 s / 1 核 | **26 s / 8 核** |
+| 三个训练 bin 一起 | — | **55 s / 12 核** |
+| `junqi-cli`（不受影响） | — | 5.7 s |
+
+`junqi-cli` / `junqi-server` 仍保留 `codegen-units = 1` + thin LTO，出货二进制
+的搜索性能不受此改动影响。
+
+### burn-npu / ANE 不能用
+
+`burn-npu` 0.6.0（2026-12 发布）确实支持 Apple Silicon，走 CoreML/MIL 调用
+Neural Engine，但它的 README 写明 **“Doesn't work: training (no autograd)”**，
+只覆盖推理，并且要求 rustc 1.95（本机 1.89）。ANE 本身也不提供 Burn 需要的
+反向传播接口。所以训练继续留在 wgpu/Metal；ANE 最多对**部署期的信念前向**有意义，
+而那不是瓶颈（一次决策只算一次整盘前向，约 2 ms）。
+

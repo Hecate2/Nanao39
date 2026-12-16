@@ -6,3 +6,4 @@ belief2.txt
 policy.txt
 value.txt
 docs/*.local.md
+models/board-*.txt

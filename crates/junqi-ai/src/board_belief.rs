@@ -144,6 +144,13 @@ pub struct BoardSample {
     pub label: Vec<i16>,
     /// Candidate mask per square (13 bytes, 1 = allowed).
     pub mask: Vec<u8>,
+    /// Owner seat per square (`NOBODY` on empty squares).
+    pub owner: Vec<u8>,
+    /// Pieces of each code each seat can still be hiding: the full pool minus
+    /// everything the viewer has already seen revealed. This is the count
+    /// constraint a joint (board-level) posterior should respect, and it is
+    /// what `balance_counts` in the per-piece bot uses for the same purpose.
+    pub pool: Vec<[u16; NUM_CODES]>,
     pub n: usize,
 }
 
@@ -151,7 +158,47 @@ pub struct BoardSample {
 ///
 /// Every `cfg.every` plies, and for every seat that is not on the moving team
 /// (a seat cannot learn about its own pieces), one sample is taken.
+///
+/// Games are independent and each one draws only from its own seed, so the
+/// generator is split over every core. Every epoch regenerates its positions;
+/// generation is a small part of an epoch (0.1-0.2 s for 1200 games) but it is
+/// free to parallelise and keeps that true as the batches grow.
 pub fn collect_board(cfg: &LearnCfg, from: u32, to: u32) -> Vec<BoardSample> {
+    let games = to.saturating_sub(from);
+    if games == 0 {
+        return Vec::new();
+    }
+    let threads = std::thread::available_parallelism()
+        .map(|v| v.get())
+        .unwrap_or(4)
+        .min(games as usize);
+    if threads <= 1 {
+        return collect_range(cfg, from, to);
+    }
+    let per = (games as usize).div_ceil(threads);
+    let mut parts: Vec<Vec<BoardSample>> = Vec::new();
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..threads)
+            .map(|k| {
+                let a = from + (k * per) as u32;
+                let b = (a + per as u32).min(to);
+                s.spawn(move || collect_range(cfg, a, b))
+            })
+            .collect();
+        for h in handles {
+            parts.push(h.join().expect("collect_board worker"));
+        }
+    });
+    // Keep the sample order independent of the thread count so a run stays
+    // reproducible: parts are contiguous game ranges in game order.
+    let mut out = Vec::new();
+    for p in parts {
+        out.extend(p);
+    }
+    out
+}
+
+fn collect_range(cfg: &LearnCfg, from: u32, to: u32) -> Vec<BoardSample> {
     let w = Weights::default();
     let board = std::sync::Arc::new(Board::new(cfg.map));
     let seats: [bool; 4] = if cfg.map == MapKind::Two {
@@ -230,10 +277,28 @@ fn sample_for(g: &Game, viewer: u8) -> BoardSample {
             mask[i * NUM_CODES + c] = ((m >> c) & 1) as u8;
         }
     }
+    let mut pool = vec![[0u16; NUM_CODES]; 4];
+    for seat in 0..4u8 {
+        for c in 1..NUM_CODES {
+            pool[seat as usize][c] = code_count(c as u8) as u16;
+        }
+        for i in 0..n {
+            if g.owner[i] != seat {
+                continue;
+            }
+            let v = g.visible(viewer, i);
+            if v != EMPTY {
+                pool[seat as usize][v as usize] =
+                    pool[seat as usize][v as usize].saturating_sub(1);
+            }
+        }
+    }
     BoardSample {
         tok: board_tokens(g, viewer),
         label,
         mask,
+        owner: g.owner[..n].to_vec(),
+        pool,
         n,
     }
 }

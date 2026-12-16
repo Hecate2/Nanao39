@@ -7,6 +7,12 @@ pub(crate) fn load_model(path: &str) -> Option<Arc<BeliefModel>> {
     BeliefModel::load(&text).map(Arc::new)
 }
 
+/// Board Transformer prior (`models/board-*.txt`), if the file exists.
+pub(crate) fn load_board(path: &str) -> Option<Arc<BoardModel>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    BoardModel::load(&text).map(Arc::new)
+}
+
 pub(crate) fn belief_model() -> Option<Arc<BeliefModel>> {
     // JUNQI_BELIEF lets a user or an experiment point at another model file
     // without overwriting the default.
@@ -353,6 +359,25 @@ pub(crate) fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
                 b.model_four = Some(m);
             }
             b.belief_cond = true;
+            Box::new(b)
+        }
+        // Whole-board Transformer prior (DeepJunqi-style). Same d2s4 shell as
+        // `pimc2b`, but the belief prior comes from the board models trained
+        // and export-verified by the `board` binary in `junqi-burn`
+        // (`models/board-two.txt`, `models/board-four.txt`). Falls back to
+        // `pimc2b` behaviour when the files are absent.
+        "pimc2bo" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            set_models(&mut b, 0.0);
+            b.board = load_board(
+                &std::env::var("JUNQI_BOARD").unwrap_or_else(|_| "models/board-two.txt".into()),
+            );
+            b.board_four = load_board(
+                &std::env::var("JUNQI_BOARD4").unwrap_or_else(|_| "models/board-four.txt".into()),
+            );
+            if b.board.is_some() || b.board_four.is_some() {
+                b.belief_lr = 1.0;
+            }
             Box::new(b)
         }
         // Burn-trained two-hidden-layer belief model (models/belief-burn.txt).

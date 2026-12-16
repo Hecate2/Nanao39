@@ -91,6 +91,15 @@ pub struct PimcBot {
     /// from four-player team self-play. Falls back to `model` when absent, so
     /// older installs with only the two-player file keep working.
     pub model_four: Option<Arc<BeliefModel>>,
+    /// Optional board Transformer prior (DeepJunqi-style): one token per square,
+    /// full self-attention, belief per hidden square. When present it replaces
+    /// the per-piece model in `prior_table`, because it reads the whole board
+    /// and can enforce the joint "only one commander" structure.
+    pub board: Option<Arc<crate::board_model::BoardModel>>,
+    /// Board Transformer for the four-player map (129 squares). Falls back to
+    /// `board` when absent, and the model is rejected if its token count does
+    /// not match the map, so a two-player file can never leak into a team game.
+    pub board_four: Option<Arc<crate::board_model::BoardModel>>,
     /// Strength of the learned prior (0 = ignore it; 1.0 is the default).
     pub belief_lr: f32,
     /// Evaluate the belief model as a conditional softmax over the piece's
@@ -230,6 +239,8 @@ impl PimcBot {
             turns: true,
             model: None,
             model_four: None,
+            board: None,
+            board_four: None,
             belief_lr: 1.0,
             belief_cond: false,
             belief_joint: false,
