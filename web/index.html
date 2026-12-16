@@ -28,6 +28,16 @@
       <div id="status" class="status"></div>
       <div id="actions" class="actions"></div>
     </div>
+    <div id="replayCard" class="card hidden">
+      <h3>历史回放</h3>
+      <div class="replay-row">
+        <button id="btnReplayPrev" title="上一手">◀</button>
+        <input id="replayRange" type="range" min="0" max="0" value="0">
+        <button id="btnReplayNext" title="下一手">▶</button>
+      </div>
+      <div id="replayInfo" class="replay-info"></div>
+      <div class="row"><button id="btnReplayLive" class="primary">返回当前</button></div>
+    </div>
     <div class="card">
       <h3>对局记录</h3>
       <ol id="log" class="log"></ol>
@@ -37,7 +47,6 @@
       <div id="advice" class="advice dim">点上方按钮让 AI 为当前行棋方想一步。</div>
       <div class="row">
         <button id="btnAdvice">请 AI 出招</button>
-        <label class="chk"><input type="checkbox" id="hotseat" checked> 可代打全桌</label>
       </div>
     </div>
   </aside>
@@ -126,6 +135,25 @@
     </div>
   </div>
 </div>
+
+<div id="markPop" class="mark-pop hidden">
+  <div class="mark-title">标记这枚棋子 <span id="markPiece" class="dim"></span></div>
+  <div class="mark-quick" id="markQuick"></div>
+  <div class="row mark-size">
+    <span class="dim">字号</span>
+    <button data-size="1">小</button>
+    <button data-size="2" class="active">中</button>
+    <button data-size="3">大</button>
+  </div>
+  <input id="markText" placeholder="任意字符串，最多 12 字" maxlength="12">
+  <div class="row">
+    <button id="btnMarkApply" class="primary">标记</button>
+    <button id="btnMarkClear">删除标记</button>
+    <button id="btnMarkClose" class="ghost">关闭</button>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
 
 <script src="/app.js"></script>
 </body>
