@@ -144,6 +144,11 @@ pub struct PimcBot {
     /// and exploiting a fixed reply. The probability is taken over the scores
     /// averaged over ALL samples (not per-sample) — avoids strategy fusion.
     pub policy_temp: f32,
+    /// DeepNash-inspired regret-matching temperature over sampled worlds.
+    /// For each world, measure each move's gap to that world's best move;
+    /// average those regrets and sample proportionally to
+    /// `exp(mean_regret / regret_temp)`. 0 = disabled (deterministic mean).
+    pub regret_temp: f32,
     /// Extra depth once at most N enemy pieces are still unrevealed:
     /// `(N, depth)`. Off by default; uniform depth 3 measured worse because
     /// the midgame has too much hidden information, but a flag race with few
@@ -225,6 +230,7 @@ impl PimcBot {
             layout_temp: 0.0,
             conceal: 0.0,
             policy_temp: 0.0,
+            regret_temp: 0.0,
             endgame: None,
             chance: false,
             threads: DEFAULT_THREADS.load(std::sync::atomic::Ordering::Relaxed),
@@ -525,7 +531,40 @@ impl Bot for PimcBot {
             }
         }
         let mut final_idx = bi;
-        if self.policy_temp > 0.0 && n > 1 {
+        if self.regret_temp > 0.0 && n > 1 && averages && !all.is_empty() {
+            // DeepNash-style regret matching over the sampled worlds: for each
+            // world, regret is the gap to that world's best move; average the
+            // gaps and mix proportionally to exp(regret / temperature).
+            let mut rg = vec![0.0f32; n];
+            for scores in &all {
+                let mut mx = f32::NEG_INFINITY;
+                for i in 0..n {
+                    mx = mx.max(scores[i] - conceal[i]);
+                }
+                for i in 0..n {
+                    rg[i] += (scores[i] - conceal[i]) - mx;
+                }
+            }
+            let m = rg.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let temp = self.regret_temp.max(1e-6);
+            let mut weights = Vec::with_capacity(n);
+            let mut sum = 0.0f32;
+            for &r in &rg {
+                let w = ((r - m) / temp).exp();
+                weights.push(w);
+                sum += w;
+            }
+            if sum > 0.0 {
+                let mut pick = self.rng.unit() * sum;
+                for (i, &w) in weights.iter().enumerate() {
+                    pick -= w;
+                    if pick <= 0.0 {
+                        final_idx = i;
+                        break;
+                    }
+                }
+            }
+        } else if self.policy_temp > 0.0 && n > 1 {
             // Mixed strategy among *near-best* moves only. DeepNash's value
             // of mixing is unpredictability, not playing bad moves: softmaxing
             // all scores (measured 0.17-0.38) just throws away strength. Here

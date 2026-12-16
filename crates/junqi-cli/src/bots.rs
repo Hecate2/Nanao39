@@ -276,6 +276,15 @@ pub(crate) fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
             b.policy_temp = 10.0;
             Box::new(b)
         }
+        // DeepNash-inspired regret matching across sampled worlds.
+        k if k.strip_prefix("pimc2rm").map(|x| {
+            !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit())
+        }).unwrap_or(false) => {
+            let t: f32 = k[7..].parse().unwrap_or(40.0);
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            b.regret_temp = t;
+            Box::new(b)
+        }
         "pimc2mx40" => {
             let mut b = PimcBot::new(seed, w, 2, 4);
             b.policy_temp = 40.0;
