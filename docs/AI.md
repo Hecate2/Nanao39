@@ -1643,3 +1643,91 @@ cargo build --release -p junqi-burn
 ./target/release/junqi-cli team --a pimc2bu --b pimc2b --games 80 --seed 101 --vis dark
 ./target/release/junqi-cli team --a pimc2bhu --b pimc2bh --games 80 --seed 101 --vis dark
 ```
+
+## 本轮（2026-12）：RNN/LSTM/GRU/Transformer 序列信念与 DeepNash 遗憾匹配（默认不变）
+
+新增 `crates/junqi-burn/src/bin/seq.rs`：在 48 维静态特征之外，把每颗棋子的
+公开轨迹编码成最多 12 步的 token 序列（相对行列、铁路/行营/九宫、推进差、
+战斗胜负、工步手、距离、步序正余弦位置编码，16 维/token），比较 MLP、
+简单 RNN、GRU、LSTM、Transformer 编码器。全部支持人工棋谱与四国自对弈，
+CPU（NdArray）与集成 GPU（WGPU/Metal）均可运行。
+
+### 1. CPU 与集成 GPU 速度对照
+
+人工 100 局（97,303 样本）、batch=256、RNN/GRU/LSTM 隐层 32、head 48、
+Transformer d_model=32/2 头/1 层，每 epoch 时间（不含首次 WGPU 着色器启动）：
+
+| 模型 | CPU | 集成 GPU (Metal) | 更快 |
+| --- | --- | --- | --- |
+| MLP | 0.28 s | 0.63 s（启动约 2.5 s） | CPU |
+| RNN | 1.2 s | 2.95 s（启动约 4.6 s） | CPU |
+| GRU | 4.6 s | 7.9 s（启动约 9.1 s） | CPU |
+| LSTM | 6.0～7.4 s | 10.8 s（启动约 11.1 s） | CPU |
+| Transformer | 8.1 s | **2.8 s**（启动约 11.4 s） | **GPU** |
+
+结论：小 MLP 与逐步循环的 RNN/GRU/LSTM 在 CPU 更快（循环每一步都有小算子，
+GPU 调度开销占主导）；Transformer 的批量矩阵运算能让集成 GPU 快约 2.9 倍。
+`seq` 默认仍用 CPU，Transformer 建议显式 `--backend gpu`。
+
+### 2. 序列模型没有超过 48 维静态特征
+
+人工棋谱（100 局训练 / 200 局测试，测试集 203,716 样本，8 轮）：
+
+| 模型 | 测试集 top-1 | NLL |
+| --- | --- | --- |
+| MLP（同样本基线） | **0.3834** | **1.7922** |
+| RNN | 0.3781 | 1.8295 |
+| GRU | 0.3799 | 1.8299 |
+| LSTM | 0.3788 | 1.8330 |
+| Transformer | 0.3782 | 1.8183 |
+
+四国自对弈（留出 500 局 / 6,933 样本）：
+
+| 训练局数 / 样本 | MLP top-1 | GRU top-1 | Transformer top-1 |
+| --- | --- | --- | --- |
+| 8,000 局 / 109,950 | 0.5438 | 0.5449 | 0.5497 |
+| 20,000 局 / 275,418 | 0.5462 (NLL 1.0815) | — | 0.5477 (NLL 1.0835) |
+
+序列模型最多只高出 0.0015～0.006，处在 6,933 样本的噪声范围内（标准误约
+0.006），NLL 也没有改善；人工棋谱上反而全部低于同样本 MLP。说明 48 维
+特征已经包含了轨迹的主要可读信息，单纯把相同信息按步展开成 RNN/Transformer
+不能带来可测的读子或棋力提升，因此**不接入默认 Bot、不设为默认**。
+
+### 3. DeepNash 思路：每世界遗憾匹配混合策略（负结果）
+
+已有 `policy_temp`（near-best 混合）与 `conceal`（对抗伪装）是 DeepNash 的
+轻量实现；本轮再试一种最直接的“遗憾匹配”：对每个采样世界计算每个根着法
+相对该世界最佳着的遗憾（分数差），对世界求平均后按
+`exp(mean_regret / regret_temp)` 采样（`PimcBot.regret_temp`，别名
+`pimc2rm<温度>`）。两国暗棋成对 80 局、种子 4242：
+
+| 对局 | A 得分（A 胜-和-负） | B（遗憾匹配）得分 |
+| --- | --- | --- |
+| `pimc2` / `pimc2rm40` | 0.61（47-3-30） | 0.39 |
+| `pimc2` / `pimc2rm150` | 0.88（68-4-8） | 0.12 |
+| `pimc2b`（读子AI）/ `pimc2rm40` | 0.78（62-1-17） | 0.22 |
+
+和之前全走法/近最佳 softmax 的结论一致：没有 R-NaD 式均衡训练与策略池，
+只在静态评估分上做混合，会把好棋与坏棋一起随机化，棋力明显下降；温度越高
+混合越均匀、越差。`regret_temp` 默认 0，仅保留为消融开关，默认仍用
+`conceal` + 确定性最大均值。
+
+复现：
+
+```bash
+cargo build --release -p junqi-burn --bin seq
+# CPU 与 GPU 速度（同一份人工 100 局数据，跑 2 轮看第 2 轮稳态时间）
+./target/release/seq --source human --model transformer --backend gpu \
+  --max-games 100 --epochs 2 --d-model 32 --heads 2 --layers 1 --batch 256
+./target/release/seq --source human --model lstm --backend cpu \
+  --max-games 100 --epochs 2 --hidden 32 --head 48 --batch 256
+# 序列信念训练（人工 / 自对弈）
+./target/release/seq --source human --model gru --backend cpu --max-games 100 \
+  --epochs 8 --hidden 32 --head 48 --batch 256 --lr 0.0003 --eval-samples 20000 --eval-all
+./target/release/seq --source selfplay --model transformer --backend gpu \
+  --games 20000 --val-games 500 --epochs 8 --d-model 32 --heads 2 --layers 1 \
+  --batch 256 --lr 0.0003 --eval-samples 20000 --eval-all
+# DeepNash 遗憾匹配消融
+./target/release/junqi-cli match --a pimc2 --b pimc2rm40 --map two --games 80 --seed 4242
+./target/release/junqi-cli match --a pimc2b --b pimc2rm40 --map two --games 80 --seed 4242
+```
