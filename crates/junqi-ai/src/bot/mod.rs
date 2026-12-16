@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use junqi_core::*;
 
-use crate::belief::{features, BeliefModel};
+use crate::belief::{candidate_mask, features, BeliefModel};
 use crate::eval::{eval_t, PosTable, Weights};
-use crate::net::{MovePrior, ValueNet, VALUE_SCALE};
+use crate::net::{MovePrior, ValueMlp, ValueNet, VALUE_SCALE};
 use crate::search::{public_pools, search_t, Pools};
 use crate::setup_prior::SetupPrior;
 
@@ -93,6 +93,13 @@ pub struct PimcBot {
     pub model_four: Option<Arc<BeliefModel>>,
     /// Strength of the learned prior (0 = ignore it; 1.0 is the default).
     pub belief_lr: f32,
+    /// Evaluate the belief model as a conditional softmax over the piece's
+    /// public candidate-code set, matching conditional-softmax training.
+    pub belief_cond: bool,
+    /// Rebalance the per-piece posteriors against each seat's remaining piece
+    /// pool (`balance_counts`): the model reads pieces independently, so the
+    /// joint "one commander" constraint has to be imposed afterwards.
+    pub belief_joint: bool,
     /// Also apply the learned belief prior to hidden *ally* pieces in team
     /// games. Allies share the layout and move policy, so the same public
     /// trajectory model can read them; this lets the search coordinate with
@@ -180,6 +187,10 @@ pub struct PimcBot {
     pub value: Option<Arc<ValueNet>>,
     /// Weight of the value term (multiplied by `VALUE_SCALE`).
     pub value_w: f32,
+    /// Deep value net (two ReLU hidden layers over 44 features). When present it
+    /// replaces the linear `value` term: same decision rule, better calibrated
+    /// P(win). Trained in `junqi-burn` on every position of self-play games.
+    pub value_mlp: Option<Arc<ValueMlp>>,
     /// Search with one decision per information set instead of one per sampled
     /// world (`isset.rs`), capping the branching of inner nodes at this many
     /// moves. 0 = plain PIMC. It measures neutral at equal cost (docs/AI.md),
@@ -220,6 +231,8 @@ impl PimcBot {
             model: None,
             model_four: None,
             belief_lr: 1.0,
+            belief_cond: false,
+            belief_joint: false,
             belief_ally: false,
             ally_turns: false,
             belief_conf: 0.0,
@@ -239,6 +252,7 @@ impl PimcBot {
             prior_topk: 0,
             value: None,
             value_w: 0.0,
+            value_mlp: None,
             iss_k: 0,
             root_width: 0,
             lmr: false,
@@ -477,8 +491,33 @@ impl Bot for PimcBot {
             decide,
             Decide::Mean | Decide::Optimistic(_) | Decide::ClippedMean(_)
         );
-        if value_w != 0.0 && averages {
-            if let Some(vn) = &self.value {
+        if value_w != 0.0 && averages && !dets.is_empty() {
+            if let Some(vm) = &self.value_mlp {
+                // Probability-space average: P(win) per sampled world, then
+                // forward to evaluation units. Averaging win probabilities is
+                // not the same as averaging material scores, and the sigmoid
+                // inside the mean is the "one-step policy improvement" term.
+                for (i, &mv) in moves.iter().enumerate() {
+                    let mut s = 0.0f32;
+                    for d in &dets {
+                        let mut c = d.clone_light();
+                        c.turn = seat;
+                        c.apply(mv);
+                        s += match c.status {
+                            Status::Finished { winner } => {
+                                if winner == team {
+                                    1.0
+                                } else {
+                                    0.0
+                                }
+                            }
+                            Status::Draw => 0.5,
+                            Status::Playing => vm.prob(&c, team, &self.w),
+                        };
+                    }
+                    vterm[i] = VALUE_SCALE * (2.0 * s / dets.len() as f32 - 1.0);
+                }
+            } else if let Some(vn) = &self.value {
                 if vn.trained && !dets.is_empty() {
                     for (i, &mv) in moves.iter().enumerate() {
                         let mut s = 0.0f32;

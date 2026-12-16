@@ -11,7 +11,9 @@ use std::sync::Arc;
 
 use junqi_core::*;
 
-use crate::belief::{collect_present_samples, collect_samples, BeliefModel, Sample, NFEAT};
+use crate::belief::{
+    collect_present_samples, collect_samples, BeliefModel, Sample, ALL_CODES_MASK, NFEAT,
+};
 use crate::bot::{Bot, PimcBot};
 use crate::eval::Weights;
 
@@ -63,14 +65,14 @@ pub struct LearnLog {
     pub accuracy: f32,
 }
 
-fn accuracy(model: &BeliefModel, xs: &[[f32; NFEAT]], ys: &[u8]) -> f32 {
+fn accuracy(model: &BeliefModel, xs: &[[f32; NFEAT]], ys: &[u8], masks: &[u16]) -> f32 {
     if ys.is_empty() {
         return 0.0;
     }
     let mut ok = 0usize;
-    for (f, &label) in xs.iter().zip(ys.iter()) {
-        let avail = [1u8; NUM_CODES];
-        let p = model.posterior(f, &avail);
+    for (i, (f, &label)) in xs.iter().zip(ys.iter()).enumerate() {
+        let mask = masks.get(i).copied().unwrap_or(ALL_CODES_MASK);
+        let p = model.posterior_mask(f, mask);
         let mut best = 0usize;
         for c in 1..NUM_CODES {
             if p[c] > p[best] {
@@ -225,7 +227,8 @@ pub fn eval_belief(cfg: &LearnCfg, model: &BeliefModel, games: u32) -> (f32, usi
     let samples = selfplay_samples(&vcfg, 0, games, |_, _| {});
     let ys: Vec<u8> = samples.iter().map(|s| s.label).collect();
     let xs: Vec<[f32; NFEAT]> = samples.iter().map(|s| s.f).collect();
-    (accuracy(model, &xs, &ys), xs.len())
+    let masks: Vec<u16> = samples.iter().map(|s| s.mask).collect();
+    (accuracy(model, &xs, &ys, &masks), xs.len())
 }
 
 /// Play self-play games, collect labeled samples, train the model. Reports
@@ -258,6 +261,7 @@ pub fn learn_belief_to(
 
     let xs: Vec<[f32; NFEAT]> = all.iter().map(|s| s.f).collect();
     let ys: Vec<u8> = all.iter().map(|s| s.label).collect();
+    let masks: Vec<u16> = all.iter().map(|s| s.mask).collect();
     let mut model = if cfg.hidden > 0 {
         BeliefModel::new_mlp(cfg.hidden, cfg.seed ^ 0x1234)
     } else {
@@ -269,6 +273,7 @@ pub fn learn_belief_to(
     let mut idx: Vec<usize> = (0..xs.len()).collect();
     let mut bx: Vec<[f32; NFEAT]> = Vec::with_capacity(batch);
     let mut by: Vec<u8> = Vec::with_capacity(batch);
+    let mut bm: Vec<u16> = Vec::with_capacity(batch);
     for epoch in 0..cfg.epochs {
         // Shuffle samples each epoch for SGD (from the identity order, as a
         // fresh index list would be).
@@ -280,11 +285,13 @@ pub fn learn_belief_to(
         for chunk in idx.chunks(batch) {
             bx.clear();
             by.clear();
+            bm.clear();
             bx.extend(chunk.iter().map(|&i| xs[i]));
             by.extend(chunk.iter().map(|&i| ys[i]));
-            loss += model.train_step(&bx, &by, cfg.lr);
+            bm.extend(chunk.iter().map(|&i| masks[i]));
+            loss += model.train_step_masked(&bx, &by, &bm, cfg.lr);
         }
-        acc = accuracy(&model, &xs, &ys);
+        acc = accuracy(&model, &xs, &ys, &masks);
         let last = epoch + 1 == cfg.epochs;
         if let Some(path) = save {
             if cfg.checkpoint_every > 0 && ((epoch + 1) % cfg.checkpoint_every == 0 || last) {

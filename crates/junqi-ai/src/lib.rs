@@ -28,6 +28,9 @@ pub use eval::{eval, quick_value, terms, Terms, Weights};
 pub use explain::{explain, Explain};
 pub use belief::{features, BeliefModel, Sample, NFEAT};
 pub use learn::{learn_belief, learn_belief_to, LearnCfg, LearnLog};
-pub use net::{move_features, position_features, MovePrior, ValueNet, MFEAT, VFEAT};
+pub use net::{
+    move_features, position_features, value_features, MovePrior, ValueMlp, ValueNet, MFEAT,
+    V2FEAT, VFEAT,
+};
 pub use search::{search, WIN};
-pub use train::{train_from_selfplay, TrainCfg, TrainStats};
+pub use train::{train_from_selfplay, TrainCfg, TrainStats, value_dataset};

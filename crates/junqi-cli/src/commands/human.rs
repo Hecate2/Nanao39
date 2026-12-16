@@ -206,7 +206,7 @@ fn train_human_belief(args: &[String], dir: &Path) {
         println!("  selfplay samples={} in {:.2}s", sp.len(), t3.elapsed().as_secs_f64());
         let repeat: usize = num(args, "--selfplay-weight", 1usize).max(1);
         for _ in 0..repeat {
-            train.extend(sp.iter().map(|s| junqi_ai::Sample { f: s.f, label: s.label }));
+            train.extend(sp.iter().map(|s| junqi_ai::Sample { f: s.f, label: s.label, mask: s.mask }));
         }
     }
     println!("  combined train samples={}", train.len());

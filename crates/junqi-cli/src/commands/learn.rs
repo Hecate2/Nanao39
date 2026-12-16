@@ -67,12 +67,12 @@ pub(crate) fn learn(args: &[String]) {
     }
 }
 
-/// Recompute top-1 accuracy from a fresh posterior with uniform availability.
+/// Recompute top-1 accuracy from a fresh conditional posterior over the
+/// sample's candidate codes.
 pub(crate) fn accuracy_of(model: &BeliefModel, samples: &[junqi_ai::belief::Sample]) -> f32 {
-    let avail = [1u8; NUM_CODES];
     let mut ok = 0usize;
     for s in samples {
-        let p = model.posterior(&s.f, &avail);
+        let p = model.posterior_mask(&s.f, s.mask);
         let mut best = 0usize;
         for c in 1..NUM_CODES {
             if p[c] > p[best] {

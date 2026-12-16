@@ -17,7 +17,9 @@ use junqi_core::*;
 
 use crate::bot::{Bot, PimcBot};
 use crate::eval::Weights;
-use crate::net::{move_features, position_features, MovePrior, ValueNet, MFEAT, VFEAT};
+use crate::net::{
+    move_features, position_features, value_features, MovePrior, ValueNet, MFEAT, V2FEAT, VFEAT,
+};
 
 pub struct TrainCfg {
     pub games: u32,
@@ -204,6 +206,102 @@ fn evaluate(net: &ValueNet, all: &[([f32; VFEAT], f32)], idx: &[usize]) -> (f32,
         ok += ((p >= 0.5) == (*y >= 0.5)) as usize;
     }
     (loss / idx.len() as f32, ok as f32 / idx.len() as f32)
+}
+
+/// Positions with their final outcome, from PIMC self-play, for training the
+/// deep value net. One sample per ply: the label is whether the moving team
+/// won, so the net is fitted on the same distribution it is used on (every
+/// stage of the game), which is the Ataraxos/DeepJunqi lesson applied to the
+/// value head rather than the belief head.
+pub fn value_dataset(cfg: &TrainCfg, limit: usize) -> Vec<([f32; V2FEAT], f32)> {
+    let w = Weights::default();
+    let threads = crate::progress::cores().max(1) as u32;
+    let per = cfg.games.div_ceil(threads).max(1);
+    let per_thread = limit.div_ceil(threads as usize).max(1);
+    let mut out: Vec<([f32; V2FEAT], f32)> = Vec::new();
+    std::thread::scope(|sc| {
+        let mut hs = Vec::new();
+        let mut first = 0u32;
+        while first < cfg.games {
+            let count = per.min(cfg.games - first);
+            let w = w.clone();
+            let cfg = cfg;
+            hs.push(sc.spawn(move || value_worker(cfg, first, count, per_thread, &w)));
+            first += count;
+        }
+        for h in hs {
+            out.extend(h.join().expect("value worker"));
+        }
+    });
+    out
+}
+
+fn value_worker(
+    cfg: &TrainCfg,
+    first: u32,
+    count: u32,
+    cap: usize,
+    w: &Weights,
+) -> Vec<([f32; V2FEAT], f32)> {
+    let board = Arc::new(Board::new(cfg.map));
+    let seats: [bool; 4] = if cfg.map == MapKind::Two {
+        [true, false, true, false]
+    } else {
+        [true; 4]
+    };
+    let seat_list: &[u8] = if cfg.map == MapKind::Two {
+        &[0, 2]
+    } else {
+        &[0, 1, 2, 3]
+    };
+    let mut out: Vec<([f32; V2FEAT], f32)> = Vec::with_capacity(cap);
+    for k in 0..count {
+        if out.len() >= cap {
+            break;
+        }
+        let gi = first + k;
+        let mut g = Game::with_seats(board.clone(), Visibility::Dark, seats);
+        let mut rng = Rng::new(cfg.seed ^ (gi as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut bots: Vec<Box<dyn Bot>> = (0..seat_list.len())
+            .map(|i| {
+                let mut b = PimcBot::new(
+                    cfg.seed + gi as u64 * 8 + i as u64,
+                    w.clone(),
+                    cfg.depth,
+                    cfg.samples,
+                );
+                b.threads = 1;
+                Box::new(b) as Box<dyn Bot>
+            })
+            .collect();
+        for (k, &s) in seat_list.iter().enumerate() {
+            for (n, c) in bots[k].layout(&board, s, &mut rng) {
+                g.force_place(s, n, c);
+            }
+        }
+        let mark = out.len();
+        while g.status == Status::Playing && g.ply < cfg.max_ply && out.len() < cap {
+            let seat = g.turn;
+            let team = g.teams[seat as usize];
+            out.push((value_features(&g, team, w), team as f32));
+            let bi = seat_list.iter().position(|&s| s == seat).unwrap_or(0);
+            match bots[bi].choose(&g, seat) {
+                Some(m) => {
+                    g.apply(m);
+                }
+                None => break,
+            }
+        }
+        match g.status {
+            Status::Finished { winner } => {
+                for e in out[mark..].iter_mut() {
+                    e.1 = if e.1 as u8 == winner { 1.0 } else { 0.0 };
+                }
+            }
+            _ => out.truncate(mark),
+        }
+    }
+    out
 }
 
 pub fn train_from_selfplay(

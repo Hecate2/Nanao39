@@ -325,6 +325,267 @@ fn count_near_flag(g: &Game, team: usize, near_enemy: bool) -> f32 {
     n
 }
 
+/// Input width of the deep value net: the 22 hand features above plus
+/// per-code counts and the interactions that a linear model cannot express.
+pub const V2FEAT: usize = 44;
+
+pub const VALUE2_FEATURE_NAMES: [&str; V2FEAT] = [
+    // 0..21 mirror `position_features`
+    "bias",
+    "material",
+    "mobile",
+    "high_ranks",
+    "bombs",
+    "engineers",
+    "mines",
+    "progress",
+    "rail",
+    "camps",
+    "flag_guards",
+    "flag_pressure",
+    "unrevealed",
+    "eng_x_mines",
+    "bomb_x_big",
+    "guards_x_eng",
+    "ply",
+    "our_raiders",
+    "enemy_raiders",
+    "centre",
+    "hand_eval",
+    "own_material_share",
+    // 22..32: one difference per remaining code
+    "d_cic",
+    "d_arm",
+    "d_div",
+    "d_brg",
+    "d_reg",
+    "d_bat",
+    "d_coy",
+    "d_plt",
+    "d_eng",
+    "d_bomb",
+    "d_mine",
+    // 33..43: shape and interaction terms
+    "alive_diff",
+    "quiet",
+    "enemy_advance",
+    "own_advance",
+    "enemy_at_flag",
+    "us_at_flag",
+    "our_bomb_x_their_big",
+    "their_bomb_x_our_big",
+    "our_eng_x_their_mines",
+    "their_eng_x_our_mines",
+    "our_rail",
+];
+
+/// Position features for the deep value net, from `team`'s point of view.
+pub fn value_features(g: &Game, team: u8, w: &Weights) -> [f32; V2FEAT] {
+    let base = position_features(g, team, w);
+    let mut f = [0.0f32; V2FEAT];
+    f[..VFEAT].copy_from_slice(&base);
+    let me = team as usize;
+    let op = 1 - me;
+    let mut cnt = [[0.0f32; NUM_CODES]; 2];
+    let mut alive = [0.0f32; 2];
+    let mut own_adv = 0.0f32;
+    let mut en_adv = 0.0f32;
+    let mut our_rail = 0.0f32;
+    for i in 0..g.b.n {
+        let c = g.code[i];
+        if c == EMPTY || g.owner[i] == NOBODY {
+            continue;
+        }
+        let t = g.teams[g.owner[i] as usize] as usize;
+        cnt[t][c as usize] += 1.0;
+        alive[t] += 1.0;
+        if c == MINE || c == FLAG {
+            continue;
+        }
+        if t == me && g.b.on_rail(i as u32) {
+            our_rail += 1.0;
+        }
+        // 推进入侵度：到对方九宫所在半区的最大进度，0..6。
+        let p = progress(g, g.owner[i], i);
+        if t == me {
+            own_adv = own_adv.max(p);
+        } else {
+            en_adv = en_adv.max(p);
+        }
+    }
+    let codes = [
+        CIC, ARM, DIV, BRG, REG, BAT, COY, PLT, ENG, BOMB, MINE,
+    ];
+    for (k, &c) in codes.iter().enumerate() {
+        f[22 + k] = (cnt[me][c as usize] - cnt[op][c as usize]) / code_count(c) as f32;
+    }
+    f[33] = (alive[me] - alive[op]) / 8.0;
+    f[34] = g.quiet as f32 / 100.0;
+    f[35] = en_adv / 6.0;
+    f[36] = own_adv / 6.0;
+    let big = |t: usize| {
+        cnt[t][CIC as usize] + cnt[t][ARM as usize] + cnt[t][DIV as usize] + cnt[t][BRG as usize]
+    };
+    // Pieces standing next to a flag (distance 1 in the graph), per side.
+    let mut at = [0.0f32; 2];
+    for i in 0..g.b.n {
+        if g.code[i] != FLAG || g.owner[i] == NOBODY {
+            continue;
+        }
+        let ft = g.teams[g.owner[i] as usize] as usize;
+        let ord = g.b.hq_of[i];
+        if ord < 0 {
+            continue;
+        }
+        for &j in &g.b.hq_zone[ord as usize] {
+            let j = j as usize;
+            if g.code[j] == EMPTY || g.code[j] == MINE || g.owner[j] == NOBODY {
+                continue;
+            }
+            if g.b.hq_dist[ord as usize][j] > 1 {
+                continue;
+            }
+            let t = g.teams[g.owner[j] as usize] as usize;
+            if t != ft {
+                at[t] += 1.0; // enemy pieces of the flag's owner stand on it
+            }
+        }
+    }
+    f[37] = (at[me] / 4.0).min(2.0);
+    f[38] = (at[op] / 4.0).min(2.0);
+    f[39] = (cnt[me][BOMB as usize] * big(op) / 9.0).min(1.5);
+    f[40] = (cnt[op][BOMB as usize] * big(me) / 9.0).min(1.5);
+    f[41] = (cnt[me][ENG as usize] * cnt[op][MINE as usize] / 9.0).min(1.5);
+    f[42] = (cnt[op][ENG as usize] * cnt[me][MINE as usize] / 9.0).min(1.5);
+    f[43] = our_rail / 8.0;
+    f
+}
+
+/// Deep (MLP) win-probability model. Same inference contract as `ValueNet` —
+/// a probability, used at the root — but with two hidden layers over the
+/// 44-dim features above, trained in `junqi-burn`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ValueMlp {
+    pub h1: usize,
+    pub h2: usize,
+    pub w1: Vec<f32>,
+    pub b1: Vec<f32>,
+    pub w2: Vec<f32>,
+    pub b2: Vec<f32>,
+    pub w3: Vec<f32>,
+    pub b3: f32,
+}
+
+impl ValueMlp {
+    pub fn new(h1: usize, h2: usize) -> ValueMlp {
+        let mut rng = Rng::new(0xBEEF ^ (h1 as u64) << 8 ^ h2 as u64);
+        let mut fill = |n: usize, scale: f32| -> Vec<f32> {
+            (0..n).map(|_| (rng.unit() - 0.5) * 2.0 * scale).collect()
+        };
+        let s1 = (6.0 / V2FEAT as f32).sqrt();
+        let s2 = (6.0 / h1 as f32).sqrt();
+        let s3 = (6.0 / h2 as f32).sqrt();
+        ValueMlp {
+            h1,
+            h2,
+            w1: fill(h1 * V2FEAT, s1),
+            b1: vec![0.0; h1],
+            w2: fill(h2 * h1, s2),
+            b2: vec![0.0; h2],
+            w3: fill(h2, s3),
+            b3: 0.0,
+        }
+    }
+
+    /// Forward pass used by the bot. Two ReLU hidden layers.
+    pub fn prob(&self, g: &Game, team: u8, w: &Weights) -> f32 {
+        let f = value_features(g, team, w);
+        sigmoid(self.forward(&f))
+    }
+
+    pub fn forward(&self, f: &[f32; V2FEAT]) -> f32 {
+        let mut a1 = vec![0.0f32; self.h1];
+        for i in 0..self.h1 {
+            let base = i * V2FEAT;
+            let mut v = self.b1[i];
+            for k in 0..V2FEAT {
+                v += self.w1[base + k] * f[k];
+            }
+            a1[i] = if v > 0.0 { v } else { 0.0 };
+        }
+        let mut z = 0.0f32;
+        for j in 0..self.h2 {
+            let base = j * self.h1;
+            let mut v = self.b2[j];
+            for i in 0..self.h1 {
+                v += self.w2[base + i] * a1[i];
+            }
+            z += self.w3[j] * if v > 0.0 { v } else { 0.0 };
+        }
+        z + self.b3
+    }
+
+    pub fn save(&self) -> String {
+        let mut s = format!("vmlp {} {} ", self.h1, self.h2);
+        for v in self
+            .w1
+            .iter()
+            .chain(self.b1.iter())
+            .chain(self.w2.iter())
+            .chain(self.b2.iter())
+            .chain(self.w3.iter())
+        {
+            s.push_str(&format!("{:.6} ", v));
+        }
+        s.push_str(&format!("{:.6}", self.b3));
+        s
+    }
+
+    pub fn load(text: &str) -> Option<ValueMlp> {
+        let t: Vec<&str> = text.split_whitespace().collect();
+        if t.len() < 4 || t[0] != "vmlp" {
+            return None;
+        }
+        let h1: usize = t[1].parse().ok()?;
+        let h2: usize = t[2].parse().ok()?;
+        if h1 == 0 || h2 == 0 {
+            return None;
+        }
+        let want = 3 + h1 * V2FEAT + h1 + h2 * h1 + h2 + h2;
+        if t.len() != want + 1 {
+            return None;
+        }
+        let mut it = t[3..].iter().map(|v| v.parse::<f32>().ok());
+        let mut take = |n: usize| -> Option<Vec<f32>> {
+            let mut v = Vec::with_capacity(n);
+            for _ in 0..n {
+                v.push(it.next()??);
+            }
+            Some(v)
+        };
+        let w1 = take(h1 * V2FEAT)?;
+        let b1 = take(h1)?;
+        let w2 = take(h2 * h1)?;
+        let b2 = take(h2)?;
+        let w3 = take(h2)?;
+        let b3 = it.next()??;
+        Some(ValueMlp {
+            h1,
+            h2,
+            w1,
+            b1,
+            w2,
+            b2,
+            w3,
+            b3,
+        })
+    }
+
+    pub fn num_weights(&self) -> usize {
+        self.w1.len() + self.b1.len() + self.w2.len() + self.b2.len() + self.w3.len() + 1
+    }
+}
+
 fn sigmoid(x: f32) -> f32 {
     if x >= 0.0 {
         1.0 / (1.0 + (-x).exp())

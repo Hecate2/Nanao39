@@ -399,6 +399,132 @@ pub(crate) fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
             }
             Box::new(b)
         }
+        // Conditional-softmax (candidate-set) belief variants. `...mc` uses the
+        // existing belief-mid model but evaluates it conditionally (isolates
+        // the inference change); `...cnd` uses the retrained conditional model
+        // models/belief-cond.txt.
+        "pimc2bmc" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            set_models(&mut b, 1.0);
+            if let Some(m) = load_model("models/belief-mid.txt") {
+                b.model_four = Some(m);
+            }
+            b.belief_cond = true;
+            Box::new(b)
+        }
+        "pimc_bmc" => {
+            let mut b = PimcBot::new(seed, w, 3, 8);
+            b.depth_four = 3;
+            b.samples_four = 4;
+            b.belief_guard = DEFAULT_BELIEF_GUARD;
+            set_models(&mut b, 1.0);
+            if let Some(m) = load_model("models/belief-mid.txt") {
+                b.model_four = Some(m);
+            }
+            b.belief_cond = true;
+            Box::new(b)
+        }
+        "pimc2bcnd" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            set_models(&mut b, 1.0);
+            if let Some(m) = load_model("models/belief-cond.txt") {
+                b.model_four = Some(m);
+            }
+            b.belief_cond = true;
+            Box::new(b)
+        }
+        "pimc_bcnd" => {
+            let mut b = PimcBot::new(seed, w, 3, 8);
+            b.depth_four = 3;
+            b.samples_four = 4;
+            b.belief_guard = DEFAULT_BELIEF_GUARD;
+            set_models(&mut b, 1.0);
+            if let Some(m) = load_model("models/belief-cond.txt") {
+                b.model_four = Some(m);
+            }
+            b.belief_cond = true;
+            Box::new(b)
+        }
+        // Joint (count-balanced) belief variants: same model, but the per-piece
+        // posteriors are rebalanced against each seat's remaining piece pool so
+        // two pieces cannot both be "the last 司令".
+        "pimc2bj" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            set_models(&mut b, 1.0);
+            if let Some(m) = load_model("models/belief-mid.txt") {
+                b.model_four = Some(m);
+            }
+            b.belief_joint = true;
+            Box::new(b)
+        }
+        "pimc_bj" => {
+            let mut b = PimcBot::new(seed, w, 3, 8);
+            b.depth_four = 3;
+            b.samples_four = 4;
+            b.belief_guard = DEFAULT_BELIEF_GUARD;
+            set_models(&mut b, 1.0);
+            if let Some(m) = load_model("models/belief-mid.txt") {
+                b.model_four = Some(m);
+            }
+            b.belief_joint = true;
+            Box::new(b)
+        }
+        "pimc2bcj" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            set_models(&mut b, 1.0);
+            if let Some(m) = load_model("models/belief-cond.txt") {
+                b.model_four = Some(m);
+            }
+            b.belief_cond = true;
+            b.belief_joint = true;
+            Box::new(b)
+        }
+        "pimc_bcj" => {
+            let mut b = PimcBot::new(seed, w, 3, 8);
+            b.depth_four = 3;
+            b.samples_four = 4;
+            b.belief_guard = DEFAULT_BELIEF_GUARD;
+            set_models(&mut b, 1.0);
+            if let Some(m) = load_model("models/belief-cond.txt") {
+                b.model_four = Some(m);
+            }
+            b.belief_cond = true;
+            b.belief_joint = true;
+            Box::new(b)
+        }
+        // Deep value net at the root (Ataraxos-style policy/value network).
+        // `pimc2vm` = d2s4 + MLP value, `pimc2vmp` = the same plus the move
+        // prior, i.e. the one-step KL-regularised update
+        // score = Q + beta*log(prior) + lambda*(2P(win)-1)*SCALE.
+        "pimc2vm" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            set_models(&mut b, 1.0);
+            if let Some(m) = load_model("models/belief-mid.txt") {
+                b.model_four = Some(m);
+            }
+            if let Ok(text) = std::fs::read_to_string("models/value-mlp.txt") {
+                if let Some(v) = ValueMlp::load(&text) {
+                    b.value_mlp = Some(Arc::new(v));
+                    b.value_w = 1.0;
+                }
+            }
+            Box::new(b)
+        }
+        "pimc2vmp" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            set_models(&mut b, 1.0);
+            if let Some(m) = load_model("models/belief-mid.txt") {
+                b.model_four = Some(m);
+            }
+            if let Ok(text) = std::fs::read_to_string("models/value-mlp.txt") {
+                if let Some(v) = ValueMlp::load(&text) {
+                    b.value_mlp = Some(Arc::new(v));
+                    b.value_w = 1.0;
+                }
+            }
+            b.prior_w = 40.0;
+            Box::new(b)
+        }
         "pimc2bh" => human_belief_guard_bot(seed, 128.0),
         "pimc_hb" => {
             let mut b = PimcBot::new(seed, w, 3, 8);

@@ -156,6 +156,19 @@ fn tensor_y<B: Backend>(samples: &[&Sample], device: &B::Device) -> Tensor<B, 1,
     Tensor::<B, 1, Int>::from_data(TensorData::new(ys, [samples.len()]), device)
 }
 
+/// Additive logit penalty for masked-out classes: 0 for candidate codes,
+/// -10000 otherwise (so the softmax places zero probability on them).
+fn tensor_penalty<B: Backend>(samples: &[&Sample], device: &B::Device) -> Tensor<B, 2> {
+    let mut vals = Vec::with_capacity(samples.len() * 12);
+    for s in samples {
+        for j in 0..12 {
+            let code = j + 1;
+            vals.push(if (s.mask >> code) & 1 != 0 { 0.0f32 } else { -10000.0 });
+        }
+    }
+    Tensor::<B, 2>::from_data(TensorData::new(vals, [samples.len(), 12]), device)
+}
+
 fn evaluate<B: Backend>(
     model: &Mlp<B>,
     samples: &[Sample],
@@ -177,18 +190,34 @@ fn evaluate<B: Backend>(
             .expect("logits to Vec<f32>");
         for (i, s) in chunk.iter().enumerate() {
             let row = &vals[i * 12..(i + 1) * 12];
-            let mut best = 0usize;
-            for c in 1..12 {
-                if row[c] > row[best] {
-                    best = c;
+            // Deployment metric: conditional softmax over the sample's
+            // candidate-code mask (class j corresponds to code j + 1).
+            let mut best = None;
+            let mut max = f32::NEG_INFINITY;
+            let mut sum = 0.0f32;
+            for j in 0..12 {
+                if (s.mask >> (j + 1)) & 1 == 0 {
+                    continue;
+                }
+                if best.map(|b: usize| row[j] > row[b]).unwrap_or(true) {
+                    best = Some(j);
+                }
+                if row[j] > max {
+                    max = row[j];
                 }
             }
+            let sum: f32 = {
+                for j in 0..12 {
+                    if (s.mask >> (j + 1)) & 1 != 0 {
+                        sum += (row[j] - max).exp();
+                    }
+                }
+                sum
+            };
             let target = s.label as usize - 1;
-            if best == target {
+            if best == Some(target) {
                 ok += 1;
             }
-            let max = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-            let sum: f32 = row.iter().map(|v| (v - max).exp()).sum();
             let logp = row[target] - max - sum.ln();
             nll -= logp as f64;
         }
@@ -215,6 +244,10 @@ fn run<B: AutodiffBackend>(args: &[String], train: &[Sample], test: &[Sample], d
     let mut rng = Rng::new(seed);
     let mut idx: Vec<usize> = (0..train.len()).collect();
     let batch = batch.max(1);
+    let conditional = has(args, "--conditional");
+    if conditional {
+        println!("training objective: conditional softmax over candidate masks");
+    }
     let eval_model = arg(args, "--eval-model", "");
     if !eval_model.is_empty() {
         match std::fs::read_to_string(&eval_model)
@@ -254,7 +287,10 @@ fn run<B: AutodiffBackend>(args: &[String], train: &[Sample], test: &[Sample], d
             let refs: Vec<&Sample> = chunk.iter().map(|&i| &train[i]).collect();
             let x = tensor_x(&refs, device);
             let y = tensor_y(&refs, device);
-            let logits = model.forward(x);
+            let mut logits = model.forward(x);
+            if conditional {
+                logits = logits + tensor_penalty(&refs, device);
+            }
             let loss = loss_fn.forward(logits, y);
             let lv = loss
                 .clone()

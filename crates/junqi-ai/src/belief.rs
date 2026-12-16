@@ -290,6 +290,44 @@ pub fn features(g: &Game, owner: u8, node: u32) -> [f32; NFEAT] {
     f
 }
 
+/// Bitmask with every real piece code allowed (bits 1..NUM_CODES).
+pub const ALL_CODES_MASK: u16 = (((1u32 << NUM_CODES) - 1) & !1) as u16;
+
+/// Public hard constraints on the code of the piece at `node`. Mirrors the
+/// sampler's placement/history rules: an unmoved piece cannot be a mine or
+/// flag, a mine sits only in the back two rows, an unmoved front-row piece
+/// cannot be a bomb, a flag sits only in an own headquarters, and a piece
+/// that made an engineer-only railway turn is an engineer. `f` must be
+/// `features(g, owner, node)` for the same piece. Bit `c` is set when code
+/// `c` is a legal candidate.
+pub fn candidate_mask(g: &Game, f: &[f32; NFEAT], node: u32) -> u16 {
+    let moved = f[5] > 0.5;
+    let turned = f[8] > 0.5;
+    let row = g.b.local_row(node);
+    let is_hq = g.b.nk[node as usize] == NodeKind::Hq;
+    let mut mask = 0u16;
+    for c in 1..NUM_CODES {
+        let ok = !(moved && (c == MINE as usize || c == FLAG as usize))
+            && !(c == MINE as usize && row < 5)
+            && !(c == BOMB as usize && !moved && row == 1)
+            && !(c == FLAG as usize && !is_hq)
+            && !(turned && c != ENG as usize);
+        if ok {
+            mask |= 1 << c;
+        }
+    }
+    mask
+}
+
+/// Convert a candidate bitmask into the `avail` array `posterior` expects.
+pub fn mask_avail(mask: u16) -> [u8; NUM_CODES] {
+    let mut a = [0u8; NUM_CODES];
+    for c in 1..NUM_CODES {
+        a[c] = ((mask >> c) & 1) as u8;
+    }
+    a
+}
+
 /// Linear, one-hidden-layer, or two-hidden-layer multinomial logistic model
 /// over the piece codes.
 ///
@@ -464,6 +502,14 @@ impl BeliefModel {
         out
     }
 
+    /// Conditional posterior: softmax normalised only over the codes allowed
+    /// by the candidate mask. This is the deployment view of a hidden piece:
+    /// hard constraints exclude the other codes before probabilities are
+    /// compared.
+    pub fn posterior_mask(&self, f: &[f32; NFEAT], mask: u16) -> [f32; NUM_CODES] {
+        self.posterior(f, &mask_avail(mask))
+    }
+
     /// Serialize weights as whitespace-separated floats.
     /// Linear: `1`; one hidden layer: `2 <hidden>`; two hidden layers:
     /// `3 <hidden> <hidden2>`.
@@ -593,35 +639,62 @@ impl BeliefModel {
     /// One SGD step on a batch of labeled samples. Returns mean loss.
     /// `labels` holds the true code (1..NUM_CODES) for each sample.
     pub fn train_step(&mut self, xs: &[[f32; NFEAT]], labels: &[u8], lr: f32) -> f32 {
+        let masks = vec![ALL_CODES_MASK; xs.len().min(labels.len())];
+        self.train_step_masked(xs, labels, &masks, lr)
+    }
+
+    /// As `train_step`, but each sample carries a candidate-code bitmask.
+    /// The softmax is over the candidates only (conditional softmax), matching
+    /// deployment where public hard constraints exclude the other codes.
+    pub fn train_step_masked(
+        &mut self,
+        xs: &[[f32; NFEAT]],
+        labels: &[u8],
+        masks: &[u16],
+        lr: f32,
+    ) -> f32 {
         if self.hidden2 > 0 {
-            return self.train_step_mlp2(xs, labels, lr);
+            return self.train_step_mlp2(xs, labels, masks, lr);
         }
         if self.hidden > 0 {
-            return self.train_step_mlp(xs, labels, lr);
+            return self.train_step_mlp(xs, labels, masks, lr);
         }
         let mut loss = 0.0f32;
         let n = xs.len().min(labels.len()).max(1);
-        for (f, &label) in xs.iter().zip(labels.iter()) {
+        for (i, (f, &label)) in xs.iter().zip(labels.iter()).enumerate() {
             if label == 0 || label as usize >= NUM_CODES {
                 continue;
+            }
+            let mut mask = masks.get(i).copied().unwrap_or(ALL_CODES_MASK);
+            if mask & (1 << label) == 0 {
+                mask = ALL_CODES_MASK;
             }
             let logits = self.logits(f);
             let mut maxl = f32::NEG_INFINITY;
             for c in 1..NUM_CODES {
-                maxl = maxl.max(logits[c]);
+                if mask & (1 << c) != 0 {
+                    maxl = maxl.max(logits[c]);
+                }
             }
             let mut sum = 0.0f32;
             let mut probs = [0.0f32; NUM_CODES];
             for c in 1..NUM_CODES {
-                probs[c] = (logits[c] - maxl).exp();
-                sum += probs[c];
+                if mask & (1 << c) != 0 {
+                    probs[c] = (logits[c] - maxl).exp();
+                    sum += probs[c];
+                }
             }
             for c in 1..NUM_CODES {
-                probs[c] /= sum;
+                if mask & (1 << c) != 0 && sum > 0.0 {
+                    probs[c] /= sum;
+                }
             }
             loss -= (probs[label as usize] + 1e-9).ln();
             for c in 1..NUM_CODES {
                 let d = probs[c] - if c == label as usize { 1.0 } else { 0.0 };
+                if d == 0.0 {
+                    continue;
+                }
                 let base = c * NFEAT;
                 for k in 0..NFEAT {
                     self.w[base + k] -= lr * d * f[k] / n as f32;
@@ -632,7 +705,7 @@ impl BeliefModel {
         loss / n as f32
     }
 
-    fn train_step_mlp(&mut self, xs: &[[f32; NFEAT]], labels: &[u8], lr: f32) -> f32 {
+    fn train_step_mlp(&mut self, xs: &[[f32; NFEAT]], labels: &[u8], masks: &[u16], lr: f32) -> f32 {
         let mut loss = 0.0f32;
         let n = xs.len().min(labels.len()).max(1);
         let scale = lr / n as f32;
@@ -640,9 +713,13 @@ impl BeliefModel {
         let mut pre = [0.0f32; MAX_HIDDEN];
         let mut act = [0.0f32; MAX_HIDDEN];
         let mut dh = [0.0f32; MAX_HIDDEN];
-        for (f, &label) in xs.iter().zip(labels.iter()) {
+        for (i, (f, &label)) in xs.iter().zip(labels.iter()).enumerate() {
             if label == 0 || label as usize >= NUM_CODES {
                 continue;
+            }
+            let mut mask = masks.get(i).copied().unwrap_or(ALL_CODES_MASK);
+            if mask & (1 << label) == 0 {
+                mask = ALL_CODES_MASK;
             }
             for j in 0..h {
                 let base = j * NFEAT;
@@ -662,16 +739,22 @@ impl BeliefModel {
                     s += self.w2[base + j] * act[j];
                 }
                 logits[c] = s;
-                maxl = maxl.max(s);
+                if mask & (1 << c) != 0 {
+                    maxl = maxl.max(s);
+                }
             }
             let mut sum = 0.0f32;
             let mut probs = [0.0f32; NUM_CODES];
             for c in 1..NUM_CODES {
-                probs[c] = (logits[c] - maxl).exp();
-                sum += probs[c];
+                if mask & (1 << c) != 0 {
+                    probs[c] = (logits[c] - maxl).exp();
+                    sum += probs[c];
+                }
             }
             for c in 1..NUM_CODES {
-                probs[c] /= sum;
+                if mask & (1 << c) != 0 && sum > 0.0 {
+                    probs[c] /= sum;
+                }
             }
             loss -= (probs[label as usize] + 1e-9).ln();
             for j in 0..h {
@@ -679,6 +762,9 @@ impl BeliefModel {
             }
             for c in 1..NUM_CODES {
                 let d = probs[c] - if c == label as usize { 1.0 } else { 0.0 };
+                if d == 0.0 {
+                    continue;
+                }
                 self.b2[c] -= scale * d;
                 let base = c * h;
                 for j in 0..h {
@@ -702,7 +788,7 @@ impl BeliefModel {
         loss / n as f32
     }
 
-    fn train_step_mlp2(&mut self, xs: &[[f32; NFEAT]], labels: &[u8], lr: f32) -> f32 {
+    fn train_step_mlp2(&mut self, xs: &[[f32; NFEAT]], labels: &[u8], masks: &[u16], lr: f32) -> f32 {
         let mut loss = 0.0f32;
         let n = xs.len().min(labels.len()).max(1);
         let scale = lr / n as f32;
@@ -712,9 +798,13 @@ impl BeliefModel {
         let mut act2 = [0.0f32; MAX_HIDDEN];
         let mut dh1 = [0.0f32; MAX_HIDDEN];
         let mut dh2 = [0.0f32; MAX_HIDDEN];
-        for (f, &label) in xs.iter().zip(labels.iter()) {
+        for (i, (f, &label)) in xs.iter().zip(labels.iter()).enumerate() {
             if label == 0 || label as usize >= NUM_CODES {
                 continue;
+            }
+            let mut mask = masks.get(i).copied().unwrap_or(ALL_CODES_MASK);
+            if mask & (1 << label) == 0 {
+                mask = ALL_CODES_MASK;
             }
             for j in 0..h {
                 let base = j * NFEAT;
@@ -741,16 +831,22 @@ impl BeliefModel {
                     s += self.w3[base + j] * act2[j];
                 }
                 logits[c] = s;
-                maxl = maxl.max(s);
+                if mask & (1 << c) != 0 {
+                    maxl = maxl.max(s);
+                }
             }
             let mut sum = 0.0f32;
             let mut probs = [0.0f32; NUM_CODES];
             for c in 1..NUM_CODES {
-                probs[c] = (logits[c] - maxl).exp();
-                sum += probs[c];
+                if mask & (1 << c) != 0 {
+                    probs[c] = (logits[c] - maxl).exp();
+                    sum += probs[c];
+                }
             }
             for c in 1..NUM_CODES {
-                probs[c] /= sum;
+                if mask & (1 << c) != 0 && sum > 0.0 {
+                    probs[c] /= sum;
+                }
             }
             loss -= (probs[label as usize] + 1e-9).ln();
             for j in 0..h2 {
@@ -758,6 +854,9 @@ impl BeliefModel {
             }
             for c in 1..NUM_CODES {
                 let d = probs[c] - if c == label as usize { 1.0 } else { 0.0 };
+                if d == 0.0 {
+                    continue;
+                }
                 self.b3[c] -= scale * d;
                 let base = c * h2;
                 for j in 0..h2 {
@@ -797,10 +896,13 @@ impl BeliefModel {
     }
 }
 
-/// A collected training sample: features from public signals + true code.
+/// A collected training sample: features from public signals + true code,
+/// plus the public candidate-code mask at the time of collection.
 pub struct Sample {
     pub f: [f32; NFEAT],
     pub label: u8,
+    /// Bit `c` set means code `c` is a legal candidate from public hard rules.
+    pub mask: u16,
 }
 
 /// Collect labeled samples for every piece currently on the board. Features
@@ -818,10 +920,14 @@ pub fn collect_present_samples(g: &Game, out: &mut Vec<Sample>) {
             if code == EMPTY || code == FLAG {
                 continue; // flag position is public; not interesting to predict
             }
-            out.push(Sample {
-                f: features(g, p, i as u32),
-                label: code,
-            });
+            let f = features(g, p, i as u32);
+            let mut mask = candidate_mask(g, &f, i as u32);
+            if mask & (1 << code) == 0 {
+                // Never mask out the true label (defensive; legal histories
+                // should always keep it).
+                mask = ALL_CODES_MASK;
+            }
+            out.push(Sample { f, label: code, mask });
         }
     }
 }
@@ -840,6 +946,53 @@ pub fn collect_samples(g: &Game, out: &mut Vec<Sample>) {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn candidate_mask_excludes_impossible_codes() {
+        let b = Arc::new(Board::new(MapKind::Two));
+        let g = Game::with_seats(b, Visibility::Dark, [true, false, true, false]);
+        // Unmoved front-row node: no mine, no flag, no bomb.
+        let front = g.b.node(0, 1, 1);
+        let f = features(&g, 0, front);
+        let m = candidate_mask(&g, &f, front);
+        assert_eq!(m & (1 << MINE), 0);
+        assert_eq!(m & (1 << FLAG), 0);
+        assert_eq!(m & (1 << BOMB), 0);
+        assert_ne!(m & (1 << ENG), 0);
+        // Unmoved headquarters node: flag allowed; flag never outside HQ.
+        let hq = (0..g.b.n)
+            .find(|&i| g.b.nk[i] == NodeKind::Hq && g.b.home[i] == 0)
+            .unwrap() as u32;
+        let fh = features(&g, 0, hq);
+        let mh = candidate_mask(&g, &fh, hq);
+        assert_ne!(mh & (1 << FLAG), 0);
+        let non_hq = g.b.node(0, 2, 1);
+        let fnq = features(&g, 0, non_hq);
+        assert_eq!(candidate_mask(&g, &fnq, non_hq) & (1 << FLAG), 0);
+    }
+
+    #[test]
+    fn masked_softmax_trains_and_zeroes_impossible_codes() {
+        let mut m = BeliefModel::new_mlp(8, 3);
+        let mut f = [0.0f32; NFEAT];
+        f[0] = 1.0;
+        let mask = (1 << ENG) | (1 << PLT);
+        let xs = vec![f; 16];
+        let ys = vec![ENG; 16];
+        let masks = vec![mask; 16];
+        for _ in 0..60 {
+            m.train_step_masked(&xs, &ys, &masks, 0.5);
+        }
+        let p = m.posterior_mask(&f, mask);
+        assert_eq!(p[MINE as usize], 0.0);
+        assert_eq!(p[CIC as usize], 0.0);
+        assert!(p[ENG as usize] > 0.9, "masked target should dominate");
+        // A mask that excludes the label falls back to full softmax (finite).
+        let bad = (1 << MINE) as u16;
+        let masks = vec![bad; 4];
+        let l = m.train_step_masked(&xs[..4], &ys[..4], &masks, 0.5);
+        assert!(l.is_finite());
+    }
 
     #[test]
     fn feature_shape() {

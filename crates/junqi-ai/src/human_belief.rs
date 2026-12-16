@@ -81,11 +81,11 @@ pub fn eval_samples(model: &BeliefModel, samples: &[Sample]) -> (f32, f64) {
     if samples.is_empty() {
         return (0.0, 0.0);
     }
-    let avail = [1u8; NUM_CODES];
     let mut ok = 0usize;
     let mut nll = 0.0f64;
     for s in samples {
-        let p = model.posterior(&s.f, &avail);
+        // Deployment metrics: conditional posterior over the candidate codes.
+        let p = model.posterior_mask(&s.f, s.mask);
         let mut best = 0usize;
         for c in 1..NUM_CODES {
             if p[c] > p[best] {
@@ -117,11 +117,13 @@ pub fn train_belief_samples(
     }
     let xs: Vec<[f32; NFEAT]> = samples.iter().map(|s| s.f).collect();
     let ys: Vec<u8> = samples.iter().map(|s| s.label).collect();
+    let masks: Vec<u16> = samples.iter().map(|s| s.mask).collect();
     let batch = batch.max(1);
     let mut rng = Rng::new(seed ^ 0xABCD);
     let mut idx: Vec<usize> = (0..xs.len()).collect();
     let mut bx: Vec<[f32; NFEAT]> = Vec::with_capacity(batch);
     let mut by: Vec<u8> = Vec::with_capacity(batch);
+    let mut bm: Vec<u16> = Vec::with_capacity(batch);
     for epoch in 0..epochs {
         for (i, v) in idx.iter_mut().enumerate() {
             *v = i;
@@ -132,9 +134,11 @@ pub fn train_belief_samples(
         for chunk in idx.chunks(batch) {
             bx.clear();
             by.clear();
+            bm.clear();
             bx.extend(chunk.iter().map(|&i| xs[i]));
             by.extend(chunk.iter().map(|&i| ys[i]));
-            loss += model.train_step(&bx, &by, lr_e);
+            bm.extend(chunk.iter().map(|&i| masks[i]));
+            loss += model.train_step_masked(&bx, &by, &bm, lr_e);
         }
         if (epoch + 1) % 5 == 0 || epoch + 1 == epochs {
             let loss_avg = loss / ((xs.len() + batch - 1) / batch).max(1) as f32;
