@@ -110,10 +110,28 @@ pub struct PimcBot {
     /// Evaluate the belief model as a conditional softmax over the piece's
     /// public candidate-code set, matching conditional-softmax training.
     pub belief_cond: bool,
+    /// Same conditional softmax, but only on the two-player map. The canonical
+    /// default uses `belief-cond-two` there while the four-player map uses the
+    /// board model (or its own per-piece models), so a single global switch
+    /// would condition a model that was trained without it.
+    pub belief_cond_two: bool,
     /// Rebalance the per-piece posteriors against each seat's remaining piece
     /// pool (`balance_counts`): the model reads pieces independently, so the
     /// joint "one commander" constraint has to be imposed afterwards.
     pub belief_joint: bool,
+    /// Let the belief prior choose the flag's headquarters and mine squares
+    /// (`determinize_with_cache_opt`), not just the remaining mobile pieces.
+    /// Off by default so historical bots reproduce their documented results.
+    pub belief_flag_mine: bool,
+    /// When > 0, temper the belief posterior as `w ∝ p^belief_pow` instead of
+    /// the linear `1 + lr*(12p-1)` blend. 1.0 is the posterior itself; below 1
+    /// is flatter, above 1 is sharper. 0 keeps the historical transform.
+    pub belief_pow: f32,
+    /// World reweighting exponent for the whole-board posterior: after
+    /// sampling worlds, weight each world's search scores by
+    /// `exp(world_beta * log P(world))`, where `log P` sums the log prior of
+    /// the hidden enemy assignments in that world. 0 = plain uniform average.
+    pub world_beta: f32,
     /// Also apply the learned belief prior to hidden *ally* pieces in team
     /// games. Allies share the layout and move policy, so the same public
     /// trajectory model can read them; this lets the search coordinate with
@@ -249,7 +267,11 @@ impl PimcBot {
             belief_mix: 0.0,
             belief_lr: 1.0,
             belief_cond: false,
+            belief_cond_two: false,
             belief_joint: false,
+            belief_flag_mine: false,
+            belief_pow: 0.0,
+            world_beta: 0.0,
             belief_ally: false,
             ally_turns: false,
             belief_conf: 0.0,
@@ -381,14 +403,58 @@ impl Bot for PimcBot {
         );
         let mut dets: Vec<Game> = Vec::with_capacity(samples as usize);
         for _ in 0..samples {
-            dets.push(g.determinize_with_cache(
+            dets.push(g.determinize_with_cache_opt(
                 seat,
                 &mut self.rng,
                 prior.as_deref(),
                 self.belief_guard,
                 &belief,
+                self.belief_flag_mine,
             ));
         }
+        // 1b. Optional world reweighting by the whole-board posterior. The
+        // sampler already draws worlds from a prior-weighted distribution, but
+        // averaging search scores equally binds the plan to every sampled world
+        // alike; weighting by the log prior of each world's hidden assignment
+        // sharpens toward the assignments the posterior considers most likely.
+        let world_w: Vec<f32> = if self.world_beta > 0.0 && dets.len() > 1 {
+            if let Some(pr) = prior.as_ref() {
+                let mut logs = Vec::with_capacity(dets.len());
+                for d in &dets {
+                    let mut s = 0.0f32;
+                    for i in 0..g.b.n {
+                        let o = g.owner[i];
+                        if o == NOBODY || o == seat || g.teams[o as usize] == team {
+                            continue;
+                        }
+                        if g.visible(seat, i) != EMPTY {
+                            continue;
+                        }
+                        let c = d.code[i] as usize;
+                        if c > 0 && c < NUM_CODES {
+                            s += pr[i * NUM_CODES + c].max(1e-6).ln();
+                        }
+                    }
+                    logs.push(self.world_beta * s);
+                }
+                let mx = logs.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let mut w: Vec<f32> = logs.iter().map(|v| (v - mx).exp()).collect();
+                let sum: f32 = w.iter().sum();
+                if sum > 0.0 {
+                    let k = dets.len() as f32 / sum;
+                    for x in &mut w {
+                        *x *= k;
+                    }
+                } else {
+                    w = vec![1.0; dets.len()];
+                }
+                w
+            } else {
+                vec![1.0; dets.len()]
+            }
+        } else {
+            vec![1.0; dets.len()]
+        };
         // 2. Score every sample. The samples are independent, so this is the
         // one place where one move can use all cores. Hidden fights are
         // resolved as chance nodes over the public piece pool, so the search
@@ -466,9 +532,14 @@ impl Bot for PimcBot {
         let mut votes = vec![0u32; n];
         let mut ranks = vec![0.0f32; n];
         let mut order: Vec<usize> = (0..n).collect();
-        for scores in &all {
+        for (s_idx, scores) in all.iter().enumerate() {
+            let w = if all.len() == world_w.len() {
+                world_w[s_idx]
+            } else {
+                1.0
+            };
             for i in 0..n {
-                total[i] += decide.sample_score(scores[i]);
+                total[i] += w * decide.sample_score(scores[i]);
             }
             if matches!(decide, Decide::Vote | Decide::Rank) {
                 order.sort_by(|&a, &b| {

@@ -11,7 +11,15 @@ use junqi_core::*;
 /// back to the shared one; without either file the bot uses the plain search.
 fn with_belief(mut b: PimcBot) -> PimcBot {
     b.belief_guard = DEFAULT_BELIEF_GUARD;
-    if let Ok(text) = std::fs::read_to_string("models/belief-default.txt") {
+    // Two-player map: the conditional-softmax per-piece model, which beat the
+    // old unconditional default head to head (0.540 in canonical shell games).
+    if let Ok(text) = std::fs::read_to_string("models/belief-cond-two.txt") {
+        if let Some(m) = BeliefModel::load(&text) {
+            b.model = Some(Arc::new(m));
+            b.belief_cond_two = true;
+            b.belief_lr = 1.0;
+        }
+    } else if let Ok(text) = std::fs::read_to_string("models/belief-default.txt") {
         if let Some(m) = BeliefModel::load(&text) {
             b.model = Some(Arc::new(m));
             b.belief_lr = 1.0;

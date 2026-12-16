@@ -123,7 +123,9 @@ impl PimcBot {
             }
             if let Some(model) = model {
                 let f = features(g, g.owner[i], i as u32);
-                let pm = if self.belief_cond {
+                let cond = self.belief_cond
+                    || (self.belief_cond_two && g.b.kind == MapKind::Two);
+                let pm = if cond {
                     let mask = candidate_mask(g, &f, i as u32);
                     model.posterior_mask(&f, mask)
                 } else {
@@ -160,8 +162,12 @@ impl PimcBot {
             }
             for c in 1..NUM_CODES {
                 // posterior is a probability; scale up to a usable multiplier
-                let w = 1.0 + self.belief_lr * (p[c] * 12.0 - 1.0);
-                table[row.node * NUM_CODES + c] = w.max(0.05);
+                let w = if self.belief_pow > 0.0 {
+                    p[c].max(0.0).powf(self.belief_pow).max(1.0e-6)
+                } else {
+                    (1.0 + self.belief_lr * (p[c] * 12.0 - 1.0)).max(0.05)
+                };
+                table[row.node * NUM_CODES + c] = w;
             }
         }
         Some(table)
@@ -191,7 +197,8 @@ impl PimcBot {
             return 0.0; // immobile pieces don't reveal via movement
         }
         let f = features(&c, seat, mv.to);
-        let p = if self.belief_cond {
+        let cond = self.belief_cond || (self.belief_cond_two && g.b.kind == MapKind::Two);
+        let p = if cond {
             let mask = candidate_mask(&c, &f, mv.to);
             model.posterior_mask(&f, mask)
         } else {

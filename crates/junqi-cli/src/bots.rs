@@ -104,6 +104,179 @@ pub(crate) fn canonical_team_bot(seed: u64, w: Weights) -> Box<dyn Bot> {
     Box::new(b)
 }
 
+/// Canonical four-player default (board-four prior, guard 128, d3s4) with
+/// configurable four-player depth/samples and posterior strength.
+pub(crate) fn canonical_board_bot(
+    seed: u64,
+    depth_four: u32,
+    samples_four: u32,
+    lr: f32,
+    guard: f32,
+) -> Box<dyn Bot> {
+    canonical_board_opts(seed, depth_four, samples_four, lr, guard, false)
+}
+
+pub(crate) fn canonical_board_opts(
+    seed: u64,
+    depth_four: u32,
+    samples_four: u32,
+    lr: f32,
+    guard: f32,
+    flag_mine: bool,
+) -> Box<dyn Bot> {
+    canonical_board_x(seed, depth_four, samples_four, lr, guard, flag_mine, 0.0, 0.0)
+}
+
+/// Canonical board-prior shell with every posterior-in-search knob exposed
+/// (`pow` = posterior temperature, `beta` = world reweighting).
+pub(crate) fn canonical_board_x(
+    seed: u64,
+    depth_four: u32,
+    samples_four: u32,
+    lr: f32,
+    guard: f32,
+    flag_mine: bool,
+    pow: f32,
+    beta: f32,
+) -> Box<dyn Bot> {
+    canonical_board_file(seed, depth_four, samples_four, lr, guard, flag_mine, pow, beta, None)
+}
+
+/// Canonical board shell with an optional alternate four-player model file
+/// (`JUNQI_BOARD4_ALT` when `board4` is `Some` uses that exact path).
+pub(crate) fn canonical_board_file(
+    seed: u64,
+    depth_four: u32,
+    samples_four: u32,
+    lr: f32,
+    guard: f32,
+    flag_mine: bool,
+    pow: f32,
+    beta: f32,
+    board4: Option<&str>,
+) -> Box<dyn Bot> {
+    let mut b = PimcBot::new(seed, Weights::default(), 3, 8);
+    b.depth_four = depth_four;
+    b.samples_four = samples_four;
+    b.belief_guard = guard;
+    b.board = load_board(
+        &std::env::var("JUNQI_BOARD").unwrap_or_else(|_| "models/board-two.txt".into()),
+    );
+    let path4 = board4
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| std::env::var("JUNQI_BOARD4").unwrap_or_else(|_| "models/board-four.txt".into()));
+    b.board_four = load_board(&path4);
+    b.belief_lr = lr;
+    b.belief_flag_mine = flag_mine;
+    b.belief_pow = pow;
+    b.world_beta = beta;
+    Box::new(b)
+}
+
+/// Alternate four-player board model path for `--alt` screening tags.
+pub(crate) fn alt_board_path() -> String {
+    std::env::var("JUNQI_BOARD4_ALT").unwrap_or_else(|_| "models/board-four-d192.txt".into())
+}
+
+/// Fast screening shell with a per-piece four-player belief model instead of
+/// the board Transformer (same depth/samples options, same posterior knobs).
+pub(crate) fn four_per_piece_bot(
+    seed: u64,
+    depth_four: u32,
+    samples_four: u32,
+    lr: f32,
+    guard: f32,
+    flag_mine: bool,
+    pow: f32,
+    beta: f32,
+    cond: bool,
+) -> Box<dyn Bot> {
+    let mut b = PimcBot::new(seed, Weights::default(), 3, 8);
+    b.depth_four = depth_four;
+    b.samples_four = samples_four;
+    b.belief_guard = guard;
+    b.belief_lr = lr;
+    b.belief_flag_mine = flag_mine;
+    b.belief_pow = pow;
+    b.world_beta = beta;
+    let path = if cond {
+        "models/belief-cond.txt"
+    } else {
+        "models/belief-mid.txt"
+    };
+    if let Some(m) = load_model(path) {
+        b.model_four = Some(m);
+    }
+    b.belief_cond = cond;
+    b.belief_joint = true;
+    Box::new(b)
+}
+
+/// Two-player conditional-softmax per-piece shell with tunable posterior use.
+pub(crate) fn two_cond_bot(
+    seed: u64,
+    lr: f32,
+    guard: f32,
+    flag_mine: bool,
+    samples: u32,
+    pow: f32,
+    beta: f32,
+    model_path: Option<&str>,
+) -> Box<dyn Bot> {
+    let mut b = PimcBot::new(seed, Weights::default(), 3, samples);
+    b.depth_four = 3;
+    b.samples_four = 4;
+    b.belief_guard = guard;
+    b.belief_lr = lr;
+    b.belief_flag_mine = flag_mine;
+    b.belief_pow = pow;
+    b.world_beta = beta;
+    let path = model_path.unwrap_or("models/belief-cond-two.txt");
+    if let Some(m) = load_model(path) {
+        b.model = Some(m);
+        b.belief_cond = true;
+    }
+    Box::new(b)
+}
+
+/// Canonical `pimc` configuration (two-player per-piece model, four-player
+/// board-four, guard 128, d3s8 / d3s4) with optional flag/mine prior and
+/// conditional-softmax per-piece models for two-player sweeps.
+pub(crate) fn canonical_default_opts(
+    seed: u64,
+    lr: f32,
+    guard: f32,
+    flag_mine: bool,
+    cond: bool,
+) -> Box<dyn Bot> {
+    let mut b = PimcBot::new(seed, Weights::default(), 3, 8);
+    b.depth_four = 3;
+    b.samples_four = 4;
+    b.belief_guard = guard;
+    if cond {
+        set_models(&mut b, 1.0);
+        if let Some(m) = load_model("models/belief-cond-two.txt") {
+            b.model = Some(m.clone());
+            b.model_four = Some(m);
+        }
+        if let Some(m) = load_model("models/belief-cond.txt") {
+            b.model_four = Some(m);
+        }
+        b.belief_cond = true;
+    } else {
+        set_models(&mut b, lr);
+        if let Some(m) = load_model("models/belief-mid.txt") {
+            b.model_four = Some(m);
+        }
+    }
+    b.board_four = load_board(
+        &std::env::var("JUNQI_BOARD4").unwrap_or_else(|_| "models/board-four.txt".into()),
+    );
+    b.belief_joint = b.board_four.is_none();
+    b.belief_flag_mine = flag_mine;
+    Box::new(b)
+}
+
 pub(crate) fn model_guard_double_eng_bot(seed: u64, guard: f32, double_eng: f32) -> Box<dyn Bot> {
     let mut b = PimcBot::new(seed, Weights::default(), 2, 4);
     set_models(&mut b, 1.0);
@@ -141,8 +314,14 @@ pub(crate) fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
             b.samples_four = 4;
             b.belief_guard = DEFAULT_BELIEF_GUARD;
             set_models(&mut b, 1.0);
-            // Canonical default: midgame-trajectory belief model. Historical
-            // baselines through `model_bot` keep models/belief-four.txt.
+            // Canonical default: conditional softmax per-piece model on the
+            // two-player map (measured 0.540 over 600 canonical games against
+            // the old unconditional default), midgame-trajectory model on four.
+            // Historical baselines through `model_bot` keep their own files.
+            if let Some(m) = load_model("models/belief-cond-two.txt") {
+                b.model = Some(m);
+                b.belief_cond_two = true;
+            }
             if let Some(m) = load_model("models/belief-mid.txt") {
                 b.model_four = Some(m);
             }
@@ -533,6 +712,117 @@ pub(crate) fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
             );
             b.belief_lr = 1.0;
             Box::new(b)
+        }
+        // Two-player conditional-softmax shell (d3s8, guard 128) with tags:
+        // `_lr<percent>`, `_g<guard>`, `_fm`, `_s<samples>`, `_pt<percent>`,
+        // `_wb<percent>`, `_alt` (JUNQI_BELIEF_TWO_ALT).
+        k if k == "tw" || k.starts_with("tw_") => {
+            let (mut lr, mut guard, mut fm, mut pow, mut beta, mut samples, mut alt) =
+                (1.0f32, DEFAULT_BELIEF_GUARD, false, 0.0f32, 0.0f32, 8u32, false);
+            for tag in k[2..].split('_').filter(|s| !s.is_empty()) {
+                if tag == "fm" {
+                    fm = true;
+                } else if tag == "alt" {
+                    alt = true;
+                } else if let Some(v) = tag.strip_prefix("lr") {
+                    lr = v.parse::<u32>().unwrap_or(100) as f32 / 100.0;
+                } else if let Some(v) = tag.strip_prefix("g") {
+                    guard = v.parse().unwrap_or(128.0);
+                } else if let Some(v) = tag.strip_prefix("pt") {
+                    pow = v.parse::<u32>().unwrap_or(100) as f32 / 100.0;
+                } else if let Some(v) = tag.strip_prefix("wb") {
+                    beta = v.parse::<u32>().unwrap_or(100) as f32 / 100.0;
+                } else if let Some(v) = tag.strip_prefix("s") {
+                    samples = v.parse::<u32>().unwrap_or(8).max(1);
+                }
+            }
+            let path = if alt {
+                Some(std::env::var("JUNQI_BELIEF_TWO_ALT").unwrap_or_else(|_| "models/belief-cond-two.txt".into()))
+            } else {
+                None
+            };
+            two_cond_bot(seed, lr, guard, fm, samples, pow, beta, path.as_deref())
+        }
+        // Canonical pimc with the belief prior also choosing flag HQ / mines.
+        "pimc_fm" => canonical_default_opts(seed, 1.0, DEFAULT_BELIEF_GUARD, true, false),
+        // Canonical d3s4 shell with the alternate four-player board model
+        // (`JUNQI_BOARD4_ALT`, default models/board-four-d192.txt).
+        "pimc_alt" => {
+            let p = alt_board_path();
+            canonical_board_file(seed, 3, 4, 1.0, DEFAULT_BELIEF_GUARD, false, 0.0, 0.0, Some(&p))
+        }
+        "pimc_cnd_fm" => canonical_default_opts(seed, 1.0, DEFAULT_BELIEF_GUARD, true, true),
+        "pimc_cond" => canonical_default_opts(seed, 1.0, DEFAULT_BELIEF_GUARD, false, true),
+        "pimc_cond_lr15" => canonical_default_opts(seed, 1.5, DEFAULT_BELIEF_GUARD, false, true),
+        // Canonical board-prior shell with posterior strength (belief_lr) and
+        // structural guard sweeps: `pimc_lr<percent>` / `pimc_g<guard>`.
+        k if k.strip_prefix("pimc_lr").map(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit())).unwrap_or(false) => {
+            let lr: f32 = k[8..].parse::<u32>().unwrap_or(100) as f32 / 100.0;
+            canonical_board_bot(seed, 3, 4, lr, DEFAULT_BELIEF_GUARD)
+        }
+        k if k.strip_prefix("pimc_g").map(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit())).unwrap_or(false) => {
+            let g: f32 = k[7..].parse().unwrap_or(128.0);
+            canonical_board_bot(seed, 3, 4, 1.0, g)
+        }
+        // Fast screening shell for four-player team experiments: canonical
+        // board prior and guard 128 at depth 2 / 4 samples (about 2.4x faster
+        // per game than the d3s4 default). Tags after `pimc_fast`:
+        // `_fm`, `_lr<percent>`, `_g<guard>`, `_pt<percent>`, `_wb<percent>`.
+        k if k == "pimc_fast" || k.starts_with("pimc_fast_") => {
+            let (mut lr, mut guard, mut fm, mut pow, mut beta, mut samples, mut alt, mut per, mut depth) =
+                (1.0f32, DEFAULT_BELIEF_GUARD, false, 0.0f32, 0.0f32, 4u32, false, 0u8, 2u32);
+            for tag in k[9..].split('_').filter(|s| !s.is_empty()) {
+                if tag == "fm" {
+                    fm = true;
+                } else if tag == "alt" {
+                    alt = true;
+                } else if tag == "mid" {
+                    per = 1;
+                } else if tag == "cond" {
+                    per = 2;
+                } else if let Some(v) = tag.strip_prefix("lr") {
+                    lr = v.parse::<u32>().unwrap_or(100) as f32 / 100.0;
+                } else if let Some(v) = tag.strip_prefix("g") {
+                    guard = v.parse().unwrap_or(128.0);
+                } else if let Some(v) = tag.strip_prefix("pt") {
+                    pow = v.parse::<u32>().unwrap_or(100) as f32 / 100.0;
+                } else if let Some(v) = tag.strip_prefix("wb") {
+                    beta = v.parse::<u32>().unwrap_or(100) as f32 / 100.0;
+                } else if let Some(v) = tag.strip_prefix("s") {
+                    samples = v.parse::<u32>().unwrap_or(4).max(1);
+                } else if let Some(v) = tag.strip_prefix("d") {
+                    depth = v.parse::<u32>().unwrap_or(2).max(1);
+                }
+            }
+            if per > 0 {
+                four_per_piece_bot(seed, depth, samples, lr, guard, fm, pow, beta, per == 2)
+            } else {
+                let alt_path = alt.then(alt_board_path);
+                canonical_board_file(seed, depth, samples, lr, guard, fm, pow, beta, alt_path.as_deref())
+            }
+        }
+        // Posterior temperature: prior weight ∝ p^(percent/100).
+        k if k.strip_prefix("pimc_pt").map(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit())).unwrap_or(false) => {
+            let p: f32 = k[8..].parse::<u32>().unwrap_or(100) as f32 / 100.0;
+            canonical_board_x(seed, 3, 4, 1.0, DEFAULT_BELIEF_GUARD, false, p, 0.0)
+        }
+        // World reweighting: exp(beta * log posterior of sampled world).
+        k if k.strip_prefix("pimc_wb").map(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit())).unwrap_or(false) => {
+            let beta: f32 = k[8..].parse::<u32>().unwrap_or(100) as f32 / 100.0;
+            canonical_board_x(seed, 3, 4, 1.0, DEFAULT_BELIEF_GUARD, false, 0.0, beta)
+        }
+        // Four-player search budget sweeps on the canonical board shell:
+        // `pimc_s<N>` changes samples, `pimc_d<D>s<N>` changes depth and samples.
+        k if k.strip_prefix("pimc_s").map(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit())).unwrap_or(false) => {
+            let s: u32 = k[6..].parse().unwrap_or(4).max(1);
+            canonical_board_bot(seed, 3, s, 1.0, DEFAULT_BELIEF_GUARD)
+        }
+        k if k.strip_prefix("pimc_d").map(|x| x.contains('s') && x.bytes().all(|b| b.is_ascii_digit() || b == b's')).unwrap_or(false) => {
+            let rest = &k[6..];
+            let (d, s) = rest.split_once('s').unwrap_or(("3", "4"));
+            let d: u32 = d.parse().unwrap_or(3).max(1);
+            let s: u32 = s.parse().unwrap_or(4).max(1);
+            canonical_board_bot(seed, d, s, 1.0, DEFAULT_BELIEF_GUARD)
         }
         // Whole-board Transformer prior (DeepJunqi-style). Same d2s4 shell as
         // `pimc2b`, but the belief prior comes from the board models trained

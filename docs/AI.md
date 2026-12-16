@@ -2113,3 +2113,50 @@ Neural Engine，但它的 README 写明 **“Doesn't work: training (no autograd
 都偏高（0.6025 / 0.581）。按种子配对后差值仍然稳定，所以不影响结论，但说明
 单个种子的绝对分不能当强度。
 
+
+### 2026-12-16 轮：四国评测侧偏、两国默认切换、采样数大幅增益（未完成）
+
+1. **四国 `team` 赛制存在先手/座位偏置**：北+南（队 0）每轮先走。镜像对照
+   `greedy` vs `greedy` 800 局得分 0.545/0.549，`pimc_fast` 自对弈 200 局
+   0.565。历史 `team_match` 把 A 固定放北+南，会给 A 约 +0.05 的系统加成，
+   旧表中 <0.08 的差值需谨慎重测。已在 CLI 增加 `--fair`：同一 pair 种子与
+   布阵下交换两队的南北/东西席位，成对抵消。`greedy` fair 镜像精确 0.500。
+   同时给 `team`/`match` 增加 `--jobs N` 并行独立对局（结果与串行一致），
+   显著缩短大规模对照耗时。
+2. **两国默认切到条件逐子模型**：`pimc` 与服务端默认现在加载
+   `models/belief-cond-two.txt` 并用候选集条件 softmax
+   （`belief_cond_two` 只在两国图生效）。规范 d3s8 shell 上对旧
+   `belief-default` 默认 400 局 0.540（两次独立复测均 ≈0.540），已改默认。
+3. **四国采样数是最大且为正的增益（关键待确认）**：在 `--fair` 成对评测下，
+   fast shell（d2s4、guard128、board-four）把四国采样从 4 提到 8 得
+   0.543（200 局 seed101）与 0.570（400 局 seed777），合计 600 局 **0.561**；
+   提到 16 在 200 局 seed101 得 **0.647**（112-53-35）。这与此前文档里
+   “采样越多越差”的旧结论相反，需要下次先在规范 d3 壳上确认
+   （已排队命令：`team --a pimc_s16 --b pimc --games 200 --seed 101 --fair`，
+   并补 seed 777 / d3s8 / s32），确认后把 CLI 与 server 的 `samples_four`
+   默认从 4 调到确认值（16 或 32）。注意 s16 速度约 2x（fast shell 44ms/move）。
+4. **未通过/中性试验（已记录，避免重跑）**：
+   - 事件序列 token（最近 32 个公开事件，DeepJunqi 风格）：离线 top1/NLL
+     4 epoch 与基线持平（0.4557/1.2332 vs 0.4588/1.2338，联合 L1 略好），
+     机制上 48 维逐子轨迹特征已覆盖，未进入在线测试；代码已回退。
+   - 更大棋盘模型 d192×4L（40k 样本、6 epoch）：离线显著更强
+     （best NLL 1.1882、top1 0.4706、joint L1 3.212，基线 1.2338/0.4588/3.373），
+     但非 fair 对局 0.475（fast shell），未转化棋力；模型文件
+     `models/board-four-d192.txt` 仍在（被 .gitignore 忽略）。
+   - 整盘后验温度：线性 lr(percent) 在 fair 下 1.15 对 1.0：1000 局合计
+     0.5115（三个种子都略正但很弱）；非 fair 的 0.57 大部分来自座位偏置。
+   - `--fair` 下 `belief-mid`/`belief-cond` 逐子先验对 board-four：0.507/0.505
+     （200 局），四国棋盘模型与逐子先验在当前搜索里差别不明显。
+   - `flag_mine`（先验参与军旗/地雷落位）：四国非 fair 0.525-0.538，
+     但叠加 lr1.15 无增益；两国 0.46（有害）。未启用。
+   - `world_beta` 世界重加权：非 fair 0.525，微正但受座位偏置污染，未确认。
+   - 搜索内 chance 节点用根节点整盘后验加权重（仅我方节点）：两国
+     400 局精确 0.500（169-168-63），中性；代码已回退。
+   - 两国 cond shell 的 lr1.15（200 局 0.53）、s12、g64 只跑了一部分即中止，
+     日志见 `.trae-tmp/logs/tw_sweep.log`。
+5. **仓库临时目录**：本次全部 /tmp 日志已复制到 `.trae-tmp/logs/`（已加入
+   .gitignore）。关键日志：`fair_samples.log`（s8/s16）、`fair_models.log`、
+   `board_d192.log`、`board_evt.log`、`board_base.log`、`fast_sweep*.log`。
+   下次开始前先运行规范 d3 壳的 s8/s16 fair 确认；然后清理已证伪的实验开关
+   （`belief_pow`/`world_beta`/`belief_flag_mine` 待定）并简化 `bots.rs` 的
+   临时筛选别名。

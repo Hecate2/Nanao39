@@ -400,6 +400,23 @@ impl Game {
         guard: f32,
         cache: &BeliefCache,
     ) -> Game {
+        self.determinize_with_cache_opt(viewer, rng, prior, guard, cache, false)
+    }
+
+    /// As `determinize_with_cache`, but when `prior_fixed` is set the
+    /// multiplicative belief prior also chooses the flag's headquarters and
+    /// each mine's square instead of only the remaining mobile pieces. The
+    /// board model reads the whole position and predicts all codes, so
+    /// ignoring its flag/mine marginals throws away part of the posterior.
+    pub fn determinize_with_cache_opt(
+        &self,
+        viewer: u8,
+        rng: &mut Rng,
+        prior: Option<&[f32]>,
+        guard: f32,
+        cache: &BeliefCache,
+        prior_fixed: bool,
+    ) -> Game {
         let mut g = self.clone_light();
         let BeliefCache {
             lo,
@@ -511,8 +528,34 @@ impl Game {
                     }
                 }
                 if hn > 0 {
-                    let pick = rng.below(hn as u32) as usize;
-                    let idx = hqs[pick];
+                    let pick = if prior_fixed {
+                        if let Some(pr) = prior {
+                            let mut total = 0.0f32;
+                            for k in 0..hn {
+                                total += pr[hqs[k] * NUM_CODES + FLAG as usize].max(0.0);
+                            }
+                            if total > 0.0 {
+                                let mut r = (rng.next_u64() as f32 / u64::MAX as f32) * total;
+                                let mut c = hqs[hn - 1];
+                                for k in 0..hn {
+                                    let w = pr[hqs[k] * NUM_CODES + FLAG as usize].max(0.0);
+                                    r -= w;
+                                    if r < 0.0 {
+                                        c = hqs[k];
+                                        break;
+                                    }
+                                }
+                                c
+                            } else {
+                                hqs[rng.below(hn as u32) as usize]
+                            }
+                        } else {
+                            hqs[rng.below(hn as u32) as usize]
+                        }
+                    } else {
+                        hqs[rng.below(hn as u32) as usize]
+                    };
+                    let idx = pick;
                     g.code[idx] = FLAG;
                     avail[FLAG as usize] -= 1;
                     if let Some(pos) = unknown[..un].iter().position(|&x| x == idx) {
@@ -551,22 +594,36 @@ impl Game {
                 if cn == 0 {
                     break;
                 }
-                let idx = if guard > 1.0 {
+                let use_prior = prior_fixed && prior.is_some();
+                let idx = if guard > 1.0 || use_prior {
+                    let weight = |i: usize| -> f32 {
+                        let mut w = if near[i] { guard } else { 1.0 };
+                        if use_prior {
+                            if let Some(pr) = prior {
+                                w *= pr[i * NUM_CODES + MINE as usize].max(0.0);
+                            }
+                        }
+                        w
+                    };
                     let mut total = 0.0f32;
                     for k in 0..cn {
-                        total += if near[cand[k]] { guard } else { 1.0 };
+                        total += weight(cand[k]);
                     }
-                    let mut pick = (rng.next_u64() as f32 / u64::MAX as f32) * total;
-                    let mut chosen = None;
-                    for k in 0..cn {
-                        let i = cand[k];
-                        pick -= if near[i] { guard } else { 1.0 };
-                        if pick < 0.0 {
-                            chosen = Some(i);
-                            break;
+                    if total <= 0.0 {
+                        Some(cand[rng.below(cn as u32) as usize])
+                    } else {
+                        let mut pick = (rng.next_u64() as f32 / u64::MAX as f32) * total;
+                        let mut chosen = None;
+                        for k in 0..cn {
+                            let i = cand[k];
+                            pick -= weight(i);
+                            if pick < 0.0 {
+                                chosen = Some(i);
+                                break;
+                            }
                         }
+                        chosen.or(Some(cand[cn - 1]))
                     }
-                    chosen.or(Some(cand[cn - 1]))
                 } else {
                     Some(cand[rng.below(cn as u32) as usize])
                 };
