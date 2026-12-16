@@ -100,7 +100,17 @@ pub struct Room {
     pub report: bool,
     /// Which seat's pieces the operator actually knows in an advice room.
     pub report_seat: usize,
+    /// Position after each ply, for read-only replay and for undo. Entry 0 is
+    /// the initial position; `snapshots[p]` is the position after `p` moves.
+    snapshots: Vec<Game>,
+    /// Earliest time the next bot move is allowed. Polling clients all ask
+    /// for state, so without this two clients could advance two bot moves
+    /// between two frames and the UI would have to skip an animation.
+    last_tick: u64,
 }
+
+/// Minimum wall-clock spacing between automatic bot moves.
+const BOT_TICK_MS: u64 = 350;
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -125,6 +135,8 @@ impl Room {
             bot_ms: 0,
             report: false,
             report_seat: 0,
+            snapshots: Vec::new(),
+            last_tick: 0,
         }
     }
 
@@ -147,6 +159,7 @@ impl Room {
                 g.force_place(p as u8, n, ENG);
             }
         }
+        r.snapshots.push(g.clone());
         r.game = Some(g);
         r
     }
@@ -167,6 +180,8 @@ impl Room {
             g.force_place(seat as u8, n, c);
         }
         self.report_seat = seat;
+        self.snapshots.clear();
+        self.snapshots.push(g.clone());
         self.version += 1;
         Ok(())
     }
@@ -179,8 +194,18 @@ impl Room {
         m
     }
 
+    /// Normal rooms only accept moves from seats a person actually controls.
+    pub fn is_human_seat(&self, seat: u8) -> bool {
+        self.seats
+            .get(seat as usize)
+            .map(|s| s.kind == SeatKind::Human)
+            .unwrap_or(false)
+    }
+
     fn bot_for(&self, seat: usize) -> Box<dyn Bot> {
-        let seed = (self.version + 1) * 6364136223846793005 + seat as u64 * 1442695040888963407;
+        let seed = (self.version + 1)
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add((seat as u64).wrapping_mul(1442695040888963407));
         let w = Weights::default();
         match self.seats[seat].profile.as_str() {
             "easy" => Box::new(GreedyBot::new(seed, w)),
@@ -230,9 +255,14 @@ impl Room {
                 }
             }
         }
+        self.snapshots.clear();
+        self.snapshots.push(g.clone());
         self.game = Some(g);
         self.version += 1;
-        self.advance_bots(6);
+        // Do not advance bots here. The browser asks for state repeatedly and
+        // `tick_bots` plays exactly one bot move per request, so every move can
+        // be animated instead of jumping several plies between two frames.
+        self.last_tick = now_ms();
         Ok(())
     }
 
@@ -282,8 +312,36 @@ impl Room {
             g.apply(mv);
         }
         self.version += 1;
-        self.advance_bots(6);
+        self.record_snapshot();
+        // Give the client time to animate this move before a bot reply.
+        self.last_tick = now_ms();
         Ok(())
+    }
+
+    fn record_snapshot(&mut self) {
+        if let Some(g) = &self.game {
+            if self.snapshots.last().map(|s| s.ply) != Some(g.ply) {
+                self.snapshots.push(g.clone());
+            }
+        }
+    }
+
+    /// Play at most one automatic bot move, spaced by `BOT_TICK_MS`. This is
+    /// called by state polling, so each request exposes a single new ply.
+    pub fn tick_bots(&mut self) {
+        let now = now_ms();
+        if now.saturating_sub(self.last_tick) < BOT_TICK_MS {
+            return;
+        }
+        let seat = match &self.game {
+            Some(g) if g.status == Status::Playing => g.turn as usize,
+            _ => return,
+        };
+        if self.seats[seat].kind != SeatKind::Bot {
+            return;
+        }
+        self.last_tick = now;
+        self.advance_bots(1);
     }
 
     /// Let bots play while it is their turn.
@@ -304,11 +362,94 @@ impl Room {
             };
             self.bot_ms += t0.elapsed().as_millis() as u64;
             let Some(mv) = mv else { return };
-            if let Some(g) = self.game.as_mut() {
+            let next = if let Some(g) = self.game.as_mut() {
                 g.apply(mv);
-            }
+                g.clone()
+            } else {
+                return;
+            };
+            self.snapshots.push(next);
             self.version += 1;
         }
+    }
+
+    /// The single human seat in a human-vs-bots room, if undo is legal.
+    fn undo_seat(&self) -> Option<usize> {
+        if self.report {
+            return None;
+        }
+        let mut me = None;
+        for p in 0..4 {
+            if self.board.camp_exists[p] && self.seats[p].kind == SeatKind::Human {
+                if me.is_some() {
+                    return None;
+                }
+                me = Some(p);
+            }
+        }
+        let me = me?;
+        for p in 0..4 {
+            if p == me || !self.board.camp_exists[p] {
+                continue;
+            }
+            if !matches!(self.seats[p].kind, SeatKind::Bot | SeatKind::Open) {
+                return None;
+            }
+        }
+        Some(me)
+    }
+
+    /// Turn an empty seat into a human seat when someone joins an online room.
+    pub fn claim_seat(&mut self, seat: usize) -> Result<(), String> {
+        if seat >= 4 || !self.board.camp_exists[seat] {
+            return Err("no such seat".into());
+        }
+        match self.seats[seat].kind {
+            SeatKind::Human => return Ok(()),
+            SeatKind::Bot => return Err("seat is taken by a bot".into()),
+            SeatKind::Open => {}
+        }
+        if self.game.is_some() {
+            return Err("game already started".into());
+        }
+        self.seats[seat] = Seat::human(&format!("玩家{}", seat + 1));
+        self.version += 1;
+        Ok(())
+    }
+
+    pub fn can_undo(&self) -> bool {
+        let Some(me) = self.undo_seat() else {
+            return false;
+        };
+        self.game
+            .as_ref()
+            .map(|g| g.history.iter().any(|h| h.player as usize == me))
+            .unwrap_or(false)
+    }
+
+    /// Rewind to just before the human's most recent move. This is only
+    /// offered in single-human games; online games with another human would
+    /// otherwise let one player roll back the other's moves.
+    pub fn undo(&mut self, seat: u8) -> Result<(), String> {
+        let Some(me) = self.undo_seat() else {
+            return Err("只有单人对抗电脑的棋局可以悔棋".into());
+        };
+        if seat as usize != me {
+            return Err("not your room".into());
+        }
+        let k = {
+            let g = self.game.as_ref().ok_or("game not started")?;
+            g.history
+                .iter()
+                .rposition(|h| h.player as usize == me)
+                .ok_or("还没有可以悔的走子")?
+        };
+        let snap = self.snapshots.get(k).cloned().ok_or("缺少历史局面")?;
+        self.snapshots.truncate(k + 1);
+        self.game = Some(snap);
+        self.version += 1;
+        self.last_tick = now_ms();
+        Ok(())
     }
 
     /// Best move for a seat, computed from that seat's information only, with
@@ -326,18 +467,15 @@ impl Room {
         Ok((mv, 0.0, t0.elapsed().as_millis() as u64, ex))
     }
 
-    fn events(&self) -> Json {
-        let g = match &self.game {
-            Some(g) => g,
-            None => return Json::Arr(vec![]),
-        };
+    fn events_of(g: &Game) -> Json {
         let list: Vec<Json> = g
             .history
             .iter()
+            .enumerate()
             .rev()
-            .take(16)
+            .take(80)
             .rev()
-            .map(|h| {
+            .map(|(i, h)| {
                 let r = match h.fight {
                     Fight::Moved => "move",
                     Fight::AttackerWins => "win",
@@ -346,6 +484,7 @@ impl Room {
                     Fight::FlagTaken => "flag",
                 };
                 Json::obj(vec![
+                    ("ply", Json::num((i + 1) as f64)),
                     ("p", Json::num(h.player as f64)),
                     ("f", Json::num(h.from as f64)),
                     ("t", Json::num(h.to as f64)),
@@ -357,6 +496,27 @@ impl Room {
     }
 
     pub fn state(&self, viewer: Option<u8>) -> Json {
+        self.state_for(self.game.as_ref(), viewer, None)
+    }
+
+    /// State at a past ply. `ply` may be any snapshot from 0 to the latest
+    /// position; an out-of-range value falls back to the live position.
+    pub fn state_at(&self, viewer: Option<u8>, ply: Option<u32>) -> Json {
+        if let Some(p) = ply {
+            if let Some(g) = self.snapshots.get(p as usize) {
+                return self.state_for(Some(g), viewer, Some(p));
+            }
+        }
+        self.state_for(self.game.as_ref(), viewer, None)
+    }
+
+    fn state_for(&self, game: Option<&Game>, viewer: Option<u8>, review: Option<u32>) -> Json {
+        let live_ply = self.game.as_ref().map(|g| g.ply).unwrap_or(0);
+        let max_ply = self
+            .snapshots
+            .last()
+            .map(|g| g.ply)
+            .unwrap_or(live_ply);
         let mut out = Vec::new();
         out.push(("room", Json::str(&self.id)));
         out.push(("map", Json::str(self.map.name())));
@@ -364,6 +524,9 @@ impl Room {
         out.push(("version", Json::num(self.version as f64)));
         out.push(("bot_ms", Json::num(self.bot_ms as f64)));
         out.push(("report", Json::Bool(self.report)));
+        out.push(("livePly", Json::num(live_ply as f64)));
+        out.push(("maxPly", Json::num(max_ply as f64)));
+        out.push(("review", Json::Bool(review.is_some())));
         let seats: Vec<Json> = (0..4)
             .map(|p| {
                 Json::obj(vec![
@@ -375,7 +538,7 @@ impl Room {
                     ("ready", Json::Bool(self.layouts[p].is_some())),
                     (
                         "alive",
-                        Json::Bool(match &self.game {
+                        Json::Bool(match game {
                             Some(g) => g.alive[p],
                             None => true,
                         }),
@@ -384,11 +547,19 @@ impl Room {
             })
             .collect();
         out.push(("seats", Json::Arr(seats)));
+        let teams: Vec<Json> = match game {
+            Some(g) => (0..4).map(|p| Json::num(g.teams[p] as f64)).collect(),
+            None => (0..4).map(|p| Json::num((p % 2) as f64)).collect(),
+        };
+        out.push(("teams", Json::Arr(teams)));
 
-        match &self.game {
+        match game {
             None => {
                 out.push(("phase", Json::str("setup")));
                 out.push(("turn", Json::Null));
+                out.push(("ply", Json::num(0.0)));
+                out.push(("viewPly", Json::num(0.0)));
+                out.push(("undoable", Json::Bool(false)));
                 out.push(("legal", Json::Arr(vec![])));
                 let mut nodes = Vec::new();
                 for p in 0..4 {
@@ -401,6 +572,7 @@ impl Room {
                                 ("id", Json::num(n as f64)),
                                 ("c", Json::num(c as f64)),
                                 ("o", Json::num(p as f64)),
+                                ("pub", Json::Bool(true)),
                             ]));
                         }
                     }
@@ -418,10 +590,24 @@ impl Room {
                 out.push(("phase", Json::str(phase)));
                 out.push(("turn", Json::num(g.turn as f64)));
                 out.push(("ply", Json::num(g.ply as f64)));
-                let v = viewer.unwrap_or(0);
+                out.push(("viewPly", Json::num(g.ply as f64)));
+                out.push((
+                    "undoable",
+                    Json::Bool(review.is_none() && self.can_undo()),
+                ));
+                let v = viewer.filter(|&v| v < 4);
                 let mut nodes = Vec::new();
                 for i in 0..g.b.n {
-                    let c = g.visible(v, i);
+                    let c = match v {
+                        Some(v) => g.visible(v, i),
+                        None => {
+                            if g.vis == Visibility::All {
+                                g.code[i]
+                            } else {
+                                g.known[i]
+                            }
+                        }
+                    };
                     let o = g.owner[i];
                     if c == EMPTY && o == NOBODY {
                         continue;
@@ -435,7 +621,10 @@ impl Room {
                     ]));
                 }
                 out.push(("nodes", Json::Arr(nodes)));
-                let legal: Vec<Json> = if g.status == Status::Playing {
+                let legal: Vec<Json> = if g.status == Status::Playing
+                    && review.is_none()
+                    && v.map(|x| self.report || x == g.turn).unwrap_or(false)
+                {
                     g.legal_moves()
                         .into_iter()
                         .map(|m| Json::Arr(vec![Json::num(m.from as f64), Json::num(m.to as f64)]))
@@ -444,7 +633,7 @@ impl Room {
                     Vec::new()
                 };
                 out.push(("legal", Json::Arr(legal)));
-                out.push(("events", self.events()));
+                out.push(("events", Self::events_of(g)));
                 let winner = match g.status {
                     Status::Finished { winner } => Json::num(winner as f64),
                     _ => Json::Null,
@@ -532,4 +721,104 @@ pub fn board_json(b: &Board) -> Json {
             ),
         ),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn one_human_room() -> Room {
+        let seats = [
+            Seat::bot("bot0", "easy"),
+            Seat::bot("bot1", "easy"),
+            Seat::human("me"),
+            Seat::bot("bot3", "easy"),
+        ];
+        let mut room = Room::new("test", "key", MapKind::Four, Visibility::Dark, seats);
+        room.start().unwrap();
+        room
+    }
+
+    fn force_human_turn(room: &mut Room, seat: u8) {
+        room.game.as_mut().unwrap().turn = seat;
+    }
+
+    fn first_move(room: &Room) -> Mv {
+        room.game.as_ref().unwrap().legal_moves()[0]
+    }
+
+    #[test]
+    fn snapshots_track_every_ply() {
+        let mut room = one_human_room();
+        assert_eq!(room.snapshots.len(), 1);
+        force_human_turn(&mut room, 2);
+        let mv = first_move(&room);
+        room.apply_with(2, mv.from, mv.to, Reported::Auto).unwrap();
+        assert_eq!(room.snapshots.len(), 2);
+        assert_eq!(room.snapshots[1].ply, 1);
+        // A bot tick adds exactly one snapshot and one ply.
+        room.last_tick = 0;
+        room.tick_bots();
+        assert_eq!(room.snapshots.len(), 3);
+        assert_eq!(room.game.as_ref().unwrap().ply, 2);
+    }
+
+    #[test]
+    fn replay_is_read_only_and_keeps_live_position() {
+        let mut room = one_human_room();
+        force_human_turn(&mut room, 2);
+        let mv = first_move(&room);
+        room.apply_with(2, mv.from, mv.to, Reported::Auto).unwrap();
+        let live = room.game.as_ref().unwrap().ply;
+        let past = room.state_at(Some(2), Some(0));
+        assert_eq!(past.get("ply").and_then(|v| v.as_u32()), Some(0));
+        assert_eq!(past.get("review").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            past.get("legal").and_then(|v| v.as_arr()).map(|v| v.len()),
+            Some(0)
+        );
+        assert_eq!(room.game.as_ref().unwrap().ply, live);
+    }
+
+    #[test]
+    fn undo_rewinds_to_before_the_human_move() {
+        let mut room = one_human_room();
+        force_human_turn(&mut room, 2);
+        let mv = first_move(&room);
+        room.apply_with(2, mv.from, mv.to, Reported::Auto).unwrap();
+        assert!(room.can_undo());
+        room.last_tick = 0;
+        room.tick_bots();
+        let before = room.snapshots.len();
+        room.undo(2).unwrap();
+        assert_eq!(room.game.as_ref().unwrap().ply, 0);
+        assert_eq!(room.snapshots.len(), 1);
+        assert!(room.snapshots.len() < before);
+        assert!(!room.can_undo(), "the only human move was undone");
+    }
+
+    #[test]
+    fn undo_is_refused_with_two_humans() {
+        let seats = [
+            Seat::human("a"),
+            Seat::bot("bot1", "easy"),
+            Seat::human("b"),
+            Seat::bot("bot3", "easy"),
+        ];
+        let mut room = Room::new("test2", "key", MapKind::Four, Visibility::Dark, seats);
+        room.start().unwrap();
+        force_human_turn(&mut room, 0);
+        let mv = first_move(&room);
+        room.apply_with(0, mv.from, mv.to, Reported::Auto).unwrap();
+        assert!(!room.can_undo());
+        assert!(room.undo(0).is_err());
+    }
+
+    #[test]
+    fn normal_rooms_only_have_human_moves_on_human_seats() {
+        let room = one_human_room();
+        assert!(room.is_human_seat(2));
+        assert!(!room.is_human_seat(0));
+        assert!(!room.is_human_seat(9));
+    }
 }

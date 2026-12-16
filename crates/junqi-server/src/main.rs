@@ -260,7 +260,13 @@ fn handle(mut s: TcpStream, rooms: &Rooms, web: &str) {
                     return;
                 }
             }
-            let state = room.state(Some(0));
+            // The client always polls again with its real seat, but this first
+            // response should not leak a bot's hand. Prefer the first human
+            // seat; a pure bot room (spectator mode) returns public info only.
+            let viewer = (0..4).find(|&p| {
+                room.board.camp_exists[p] && room.seats[p].kind == SeatKind::Human
+            });
+            let state = room.state(viewer.map(|p| p as u8));
             let out = Json::obj(vec![
                 ("room", Json::str(&id)),
                 ("key", Json::str(&key)),
@@ -284,11 +290,38 @@ fn handle(mut s: TcpStream, rooms: &Rooms, web: &str) {
                 Some(r) => r,
                 None => return fail(&mut s, "404 Not Found", "no such room"),
             };
-            // Bots move when someone asks for the state; this keeps the
-            // server single threaded per room without extra workers.
-            room.advance_bots(4);
+            // Live polls advance one bot move at a time, so the browser can
+            // animate it. Replay requests (`ply`) are read-only and must not
+            // change the position.
+            let ply = q("ply").and_then(|v| v.parse::<u32>().ok());
+            if ply.is_none() {
+                room.tick_bots();
+            }
             let seat = q("seat").and_then(|v| v.parse::<u8>().ok());
-            json_resp(&mut s, &room.state(seat));
+            json_resp(&mut s, &room.state_at(seat, ply));
+        }
+        ("POST", "/api/join") => {
+            let rid = f("room").unwrap_or_default();
+            let seat = n("seat").unwrap_or(0) as usize;
+            let mut global = rooms.lock().unwrap();
+            let room = match global.get_mut(&rid) {
+                Some(r) => r,
+                None => return fail(&mut s, "404 Not Found", "no such room"),
+            };
+            if let Some(k) = f("key") {
+                if k != room.key {
+                    return fail(&mut s, "403 Forbidden", "bad key");
+                }
+            }
+            let viewer = if room.report {
+                Some(seat as u8)
+            } else {
+                match room.claim_seat(seat) {
+                    Ok(()) => Some(seat as u8),
+                    Err(e) => return fail(&mut s, "400 Bad Request", &e),
+                }
+            };
+            json_resp(&mut s, &room.state(viewer));
         }
         ("POST", "/api/observe") => {
             let map = MapKind::parse(&f("map").unwrap_or_else(|| "four".into()))
@@ -337,8 +370,18 @@ fn handle(mut s: TcpStream, rooms: &Rooms, web: &str) {
                     }
                 }
             }
+            let viewer = n("seat")
+                .map(|v| v as u8)
+                .or_else(|| {
+                    (0..4)
+                        .find(|&p| {
+                            room.board.camp_exists[p]
+                                && room.seats[p].kind == SeatKind::Human
+                        })
+                        .map(|p| p as u8)
+                });
             match room.start() {
-                Ok(()) => json_resp(&mut s, &room.state(Some(0))),
+                Ok(()) => json_resp(&mut s, &room.state(viewer)),
                 Err(e) => fail(&mut s, "400 Bad Request", &e),
             }
         }
@@ -355,6 +398,9 @@ fn handle(mut s: TcpStream, rooms: &Rooms, web: &str) {
                     return fail(&mut s, "403 Forbidden", "bad key");
                 }
             }
+            if !room.report && !room.is_human_seat(seat as u8) {
+                return fail(&mut s, "403 Forbidden", "not a human seat");
+            }
             let mut layout = Vec::new();
             if let Some(arr) = body_j.get("layout").and_then(|v| v.as_arr()) {
                 for item in arr {
@@ -369,7 +415,7 @@ fn handle(mut s: TcpStream, rooms: &Rooms, web: &str) {
             }
             if layout.is_empty() && seat < 4 {
                 let mut rng = Rng::new(now_ms() | 1);
-                layout = junqi_core::heuristic_layout(&room.board, seat as u8, &mut rng, 1);
+                layout = junqi_core::defensive_layout(&room.board, seat as u8, &mut rng);
             }
             let res = if room.report {
                 room.set_own_layout(seat, &layout)
@@ -396,8 +442,34 @@ fn handle(mut s: TcpStream, rooms: &Rooms, web: &str) {
                     return fail(&mut s, "403 Forbidden", "bad key");
                 }
             }
+            if !room.report && !room.is_human_seat(seat) {
+                return fail(&mut s, "403 Forbidden", "not a human seat");
+            }
             let rep = Reported::parse(&f("result").unwrap_or_default()).unwrap_or(Reported::Auto);
+            let viewer = if room.report {
+                room.report_seat as u8
+            } else {
+                seat
+            };
             match room.apply_with(seat, from, to, rep) {
+                Ok(()) => json_resp(&mut s, &room.state(Some(viewer))),
+                Err(e) => fail(&mut s, "400 Bad Request", &e),
+            }
+        }
+        ("POST", "/api/undo") => {
+            let rid = f("room").unwrap_or_default();
+            let seat = n("seat").unwrap_or(0) as u8;
+            let mut global = rooms.lock().unwrap();
+            let room = match global.get_mut(&rid) {
+                Some(r) => r,
+                None => return fail(&mut s, "404 Not Found", "no such room"),
+            };
+            if let Some(k) = f("key") {
+                if k != room.key {
+                    return fail(&mut s, "403 Forbidden", "bad key");
+                }
+            }
+            match room.undo(seat) {
                 Ok(()) => json_resp(&mut s, &room.state(Some(seat))),
                 Err(e) => fail(&mut s, "400 Bad Request", &e),
             }
