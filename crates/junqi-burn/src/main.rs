@@ -113,12 +113,16 @@ fn load_selfplay(args: &[String]) -> (Vec<Sample>, Vec<Sample>) {
     let depth: u32 = num(args, "--depth", 1u32);
     let samples: u32 = num(args, "--samples", 2u32);
     let every: u32 = num(args, "--every", 0u32);
+    let map = match arg(args, "--map", "four").as_str() {
+        "two" => MapKind::Two,
+        _ => MapKind::Four,
+    };
     let cfg = LearnCfg {
         games,
         depth,
         samples,
         every,
-        map: MapKind::Four,
+        map,
         seed,
         ..Default::default()
     };

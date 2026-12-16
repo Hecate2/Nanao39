@@ -142,6 +142,25 @@ pub(crate) fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
             }
             Box::new(b)
         }
+        // Canonical settings with the candidate-set conditional belief models
+        // (`belief-cond-two` on the two-player map, `belief-cond` on the four).
+        // Same inference cost; the A/B that decides whether they become the
+        // default is `pimc_cnd` vs `pimc`.
+        "pimc_cnd" => {
+            let mut b = PimcBot::new(seed, w, 3, 8);
+            b.depth_four = 3;
+            b.samples_four = 4;
+            b.belief_guard = DEFAULT_BELIEF_GUARD;
+            set_models(&mut b, 1.0);
+            if let Some(m) = load_model("models/belief-cond-two.txt") {
+                b.model = Some(m);
+            }
+            if let Some(m) = load_model("models/belief-cond.txt") {
+                b.model_four = Some(m);
+            }
+            b.belief_cond = true;
+            Box::new(b)
+        }
         // Sampling-ablation variant: canonical settings, but each sample's
         // score is clamped to ±cap before averaging (default off).
         k if k.starts_with("pimc4c") => {
@@ -324,6 +343,18 @@ pub(crate) fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
             Box::new(b)
         }
         "pimc2b" => model_bot(seed, 1.0, 0.0, 2, 4),
+        // Conditional-softmax belief trained on two-player trajectories, the
+        // two-player twin of `pimc2bcnd`. Same inference cost as `pimc2b`.
+        "pimc2ct" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            set_models(&mut b, 1.0);
+            if let Some(m) = load_model("models/belief-cond-two.txt") {
+                b.model = Some(m.clone());
+                b.model_four = Some(m);
+            }
+            b.belief_cond = true;
+            Box::new(b)
+        }
         // Burn-trained two-hidden-layer belief model (models/belief-burn.txt).
         // Mirrors `pimc2b` (two-player d2s4 reference) and `pimc` (canonical
         // four-player/team settings) so team A/B tests isolate the model.
@@ -372,8 +403,7 @@ pub(crate) fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
         // pimc2b / pimc so the team A/B isolates the model.
         // Canonical settings with the historical end-only belief-four model,
         // for reproducing the default-model A/B after `pimc` moved to mid.
-        "pimc_b4" => {
-            let mut b = PimcBot::new(seed, w, 3, 8);
+        "pimc_b4" => {            let mut b = PimcBot::new(seed, w, 3, 8);
             b.depth_four = 3;
             b.samples_four = 4;
             b.belief_guard = DEFAULT_BELIEF_GUARD;

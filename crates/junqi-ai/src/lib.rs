@@ -1,6 +1,7 @@
 pub mod arena;
 pub mod audit;
 pub mod belief;
+pub mod board_belief;
 pub mod human_belief;
 pub mod human_move;
 pub mod learn;
@@ -33,4 +34,5 @@ pub use net::{
     V2FEAT, VFEAT,
 };
 pub use search::{search, WIN};
+pub use board_belief::{board_tokens, collect_board, BoardSample, BTOK};
 pub use train::{train_from_selfplay, TrainCfg, TrainStats, value_dataset};
