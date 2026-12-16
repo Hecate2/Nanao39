@@ -112,10 +112,12 @@ fn load_selfplay(args: &[String]) -> (Vec<Sample>, Vec<Sample>) {
     let seed: u64 = num(args, "--seed", 20261216u64);
     let depth: u32 = num(args, "--depth", 1u32);
     let samples: u32 = num(args, "--samples", 2u32);
+    let every: u32 = num(args, "--every", 0u32);
     let cfg = LearnCfg {
         games,
         depth,
         samples,
+        every,
         map: MapKind::Four,
         seed,
         ..Default::default()
@@ -129,7 +131,8 @@ fn load_selfplay(args: &[String]) -> (Vec<Sample>, Vec<Sample>) {
     };
     let test = selfplay_samples(&vcfg, 0, val_games, |_, _| {});
     println!(
-        "selfplay data: train games={} samples={} val games={} samples={} in {:.2}s",
+        "selfplay data: every={} train games={} samples={} val games={} samples={} in {:.2}s",
+        every,
         games,
         train.len(),
         val_games,
@@ -212,6 +215,25 @@ fn run<B: AutodiffBackend>(args: &[String], train: &[Sample], test: &[Sample], d
     let mut rng = Rng::new(seed);
     let mut idx: Vec<usize> = (0..train.len()).collect();
     let batch = batch.max(1);
+    let eval_model = arg(args, "--eval-model", "");
+    if !eval_model.is_empty() {
+        match std::fs::read_to_string(&eval_model)
+            .ok()
+            .and_then(|t| junqi_ai::BeliefModel::load(&t))
+        {
+            Some(m) => {
+                let (a, n) = junqi_ai::human_belief::eval_samples(&m, eval_slice);
+                println!(
+                    "eval-model {} subset({}) top1={:.4} nll={:.4}",
+                    eval_model,
+                    eval_slice.len(),
+                    a,
+                    n
+                );
+            }
+            None => println!("could not load --eval-model {}", eval_model),
+        }
+    }
     let (acc0, nll0) = evaluate(&model, eval_slice, eval_batch, device);
     println!(
         "model 48->{}->{}->12 params~{} batches/epoch={} init top1={:.4} nll={:.4}",

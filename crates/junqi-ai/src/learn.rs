@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use junqi_core::*;
 
-use crate::belief::{collect_samples, BeliefModel, Sample, NFEAT};
+use crate::belief::{collect_present_samples, collect_samples, BeliefModel, Sample, NFEAT};
 use crate::bot::{Bot, PimcBot};
 use crate::eval::Weights;
 
@@ -27,6 +27,10 @@ pub struct LearnCfg {
     pub seed: u64,
     pub map: MapKind,
     pub max_ply: u32,
+    /// Collect samples every N plies during self-play (0 = only at the end).
+    /// Ataraxos/DeepJunqi train the belief model on every position of the
+    /// final policy's trajectories; end-only sampling sees just survivors.
+    pub every: u32,
     /// Write a checkpoint every N epochs (0 = only at the end). Epochs are
     /// cheap, so writing every one just adds needless I/O; a long run still
     /// gets resumable checkpoints every N epochs.
@@ -45,6 +49,7 @@ impl Default for LearnCfg {
             seed: 12345,
             map: MapKind::Two,
             max_ply: 400,
+            every: 0,
             checkpoint_every: 20,
         }
     }
@@ -126,7 +131,11 @@ fn selfplay_one(
             }
         }
     }
+    let mut out = Vec::new();
     while g.status == Status::Playing && g.ply < cfg.max_ply {
+        if cfg.every > 0 && g.ply % cfg.every == 0 {
+            collect_present_samples(&g, &mut out);
+        }
         let seat = g.turn as usize;
         let Some(bot) = bots[seat].as_mut() else {
             break;
@@ -138,8 +147,11 @@ fn selfplay_one(
             None => break,
         }
     }
-    let mut out = Vec::new();
-    collect_samples(&g, &mut out);
+    // End position is collected once; unlike the old end-only path, midgame
+    // samples above are kept even if a long game hits max_ply.
+    if g.status != Status::Playing {
+        collect_samples(&g, &mut out);
+    }
     out
 }
 
@@ -315,6 +327,32 @@ mod tests {
         let (model, samples) = learn_belief(&cfg, |_| {});
         assert!(model.trained);
         assert!(!samples.is_empty(), "self-play should yield labeled samples");
+    }
+
+    #[test]
+    fn midgame_sampling_collects_more_positions() {
+        let base = LearnCfg {
+            games: 2,
+            epochs: 1,
+            depth: 1,
+            samples: 1,
+            map: MapKind::Four,
+            seed: 99,
+            ..Default::default()
+        };
+        let end = selfplay_samples(&base, 0, base.games, |_, _| {});
+        let mid = selfplay_samples(
+            &LearnCfg { every: 10, ..base.clone() },
+            0,
+            base.games,
+            |_, _| {},
+        );
+        assert!(
+            mid.len() > end.len(),
+            "midgame sampling should add positions: mid={} end={}",
+            mid.len(),
+            end.len()
+        );
     }
 
     #[test]

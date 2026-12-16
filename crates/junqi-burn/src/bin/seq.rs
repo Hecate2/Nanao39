@@ -305,9 +305,10 @@ fn selfplay_one_seq(
         }
     }
     let mut out = Vec::new();
-    let every = cfg.max_ply; // only at end unless configured below
-    let _ = every;
     while g.status == Status::Playing && g.ply < cfg.max_ply {
+        if cfg.every > 0 && g.ply % cfg.every == 0 {
+            collect_seq_present(&g, &mut out);
+        }
         let seat = g.turn as usize;
         let Some(bot) = bots[seat].as_mut() else {
             break;
@@ -331,10 +332,12 @@ fn load_selfplay(args: &[String]) -> (Vec<SeqSample>, Vec<SeqSample>) {
     let seed: u64 = num(args, "--seed", 20261216u64);
     let depth: u32 = num(args, "--depth", 1u32);
     let samples: u32 = num(args, "--samples", 2u32);
+    let every: u32 = num(args, "--every", 0u32);
     let cfg = LearnCfg {
         games,
         depth,
         samples,
+        every,
         map: MapKind::Four,
         seed,
         ..Default::default()
@@ -381,7 +384,8 @@ fn load_selfplay(args: &[String]) -> (Vec<SeqSample>, Vec<SeqSample>) {
     };
     let test = collect(&vcfg, val_games);
     println!(
-        "selfplay seq data: train games={} samples={} val games={} samples={} in {:.2}s",
+        "selfplay seq data: every={} train games={} samples={} val games={} samples={} in {:.2}s",
+        every,
         games,
         train.len(),
         val_games,

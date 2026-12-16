@@ -134,7 +134,8 @@ guard=1 可逐局复现（`PimcBot::new` 默认不变），仅 CLI `pimc` 与服
 **默认（2026-12）**：两国暗棋 d3s8、四国 d3s4，统一用**前压护旗布阵**
 （军旗在随机大本营、三雷封住入旗道路、司令/军长第一排、师长/旅长前两排、
 炸弹 2～3 排），默认加载信念模型（两国 `models/belief-default.txt`，四国
-`models/belief-four.txt`，缺失时回退两国模型）并启用 `belief_guard = 128`。
+`models/belief-mid.txt`——自对弈全过程轨迹训练；缺失时回退
+`models/belief-four.txt` 或两国模型）并启用 `belief_guard = 128`。
 两国固定局面 `speed` 约 19.5 ms/步，四国组队实际对局平均约 23.5 ms/步
 （全核心）。相对旧的启发式布阵基线 `pimc2hm`：两国 100 局
 **95-0-5 = 0.95**；四国组队 56 局 **52-2-2 = 0.946**（当时用两国模型；

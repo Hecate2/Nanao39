@@ -17,6 +17,7 @@ pub(crate) fn learn(args: &[String]) {
         seed: num(args, "--seed", 12345u64),
         map: MapKind::parse(&arg(args, "--map", "two")).expect("bad map"),
         max_ply: 400,
+        every: num(args, "--every", 0u32),
         checkpoint_every: num(args, "--checkpoint", 20u32),
     };
     println!(

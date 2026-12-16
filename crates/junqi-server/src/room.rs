@@ -17,10 +17,15 @@ fn with_belief(mut b: PimcBot) -> PimcBot {
             b.belief_lr = 1.0;
         }
     }
-    if let Ok(text) = std::fs::read_to_string("models/belief-four.txt") {
-        if let Some(m) = BeliefModel::load(&text) {
-            b.model_four = Some(Arc::new(m));
-            b.belief_lr = 1.0;
+    // Prefer the midgame-trajectory four-player model; keep belief-four.txt
+    // as the fallback for installs that have not pulled the newer file.
+    for path in ["models/belief-mid.txt", "models/belief-four.txt"] {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if let Some(m) = BeliefModel::load(&text) {
+                b.model_four = Some(Arc::new(m));
+                b.belief_lr = 1.0;
+                break;
+            }
         }
     }
     b

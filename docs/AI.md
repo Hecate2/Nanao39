@@ -1731,3 +1731,88 @@ cargo build --release -p junqi-burn --bin seq
 ./target/release/junqi-cli match --a pimc2 --b pimc2rm40 --map two --games 80 --seed 4242
 ./target/release/junqi-cli match --a pimc2b --b pimc2rm40 --map two --games 80 --seed 4242
 ```
+
+## 本轮（2026-12）：网上先进军棋/暗棋模型调研 + 全过程轨迹信念训练（已设规范默认）
+
+### 1. 调研到的代表项目与论文
+
+| 项目/论文 | 规模与关键做法 | 对本项目的可借鉴点 |
+| --- | --- | --- |
+| [DeepJunqi](https://github.com/JimZhouZZY/DeepJunqi)（Apache-2.0，双暗/四暗军棋） | Ataraxos/DeepNash 路线。行动网络 8 层 pre-norm Transformer（宽 384、8 头、FFN 1536）；输入 129 格 + 胜/和/负 token、最近 32/64 公开事件、**按席位维护的每颗存活子候选身份集合**、学习绝对位置编码；源/目标 query-key 乘积只给当前席位合法走法打分；独立信念模型在裁判候选集内预测，按整局划分验证；四暗推理用相容世界采样 + 截断模拟 + 单步策略更新 | 信念训练分布应来自对局全过程而不只是终局；候选身份硬 mask 可作为下一步条件 softmax；搜索/策略网络需大算力，不能直接照搬 |
+| [Siguozero](https://github.com/wyx66624/siguozero)（MIT，四暗/双明） | PPO + 独立 Critic/GAE；revision 20 用整盘向量 `Linear(18009,128)` 替代棋盘 Transformer；动作坐标/相对视角编码；和棋 -0.15 且输入距 70 步无吃子的剩余步数；每人每局 4 次主动跳过；训练约 30 亿环境步，主策略 36M、Actor+Critic 近 90M | 表示和训练目标比盲堆 Transformer 更重要；大规模 PPO 本地不可复现；和棋/跳过规则仅记录不引入 |
+| [Ataraxos](https://github.com/AtaraxosAI/stratego)（Nature 2026，[预印本](https://arxiv.org/html/2511.07312v2)，Stratego 超人） | 策略-价值 Transformer + 独立信念网络 + 测试时搜索。信念网络 encoder-decoder 按行优先自回归预测对手暗子；**在最终策略自对弈轨迹的每个局面上训练**；搜索采样 ~1000/合法着法 的隐藏世界，深度 40 rollout，用平均价值做 magnetic mirror descent 单步更新 `π ∝ [exp(q) ρ^α π_θ^β]^(1/(α+β))`；RL 16×H100 一周、信念 4×H100 四天 | “最终策略轨迹每个局面”这一条无需 GPU 集群即可借鉴；搜索公式依赖稳定策略/价值网络，本机先不替换 PIMC |
+| [RNaD-JunQi](https://github.com/JimZhouZZY/RNaD-JunQi) | R-NaD 军棋，部分开源（4×2 迷你军棋 CNN 训练达 82% 对随机，代码不完整） | 确认 R-NaD 需要策略池/均衡训练，静态分数混合不够（与上轮 `regret_temp` 负结果一致） |
+| 暗棋/Banqi 类：[misty-banqi](https://github.com/brianhliou/misty-banqi)、[chinese-dark-chess-hw](https://github.com/George0828Zhang/chinese-dark-chess-hw) | Rust Banqi：αβ + Star1 chance-node expectiminimax、置换表、静态评估；另一实现用 Negascout、Star0/Star1、killer、期望搜索 | 暗棋搜索常用 chance-node 期望搜索/置换表；PIMC 已有采样世界与剪枝，显式期望树需要状态克隆与速度评估 |
+| 不完全信息前沿：[Obscuro](https://arxiv.org/abs/2506.01242)（ICLR 2026 FoW chess）、LAMIR、SePoT、[JPS](https://github.com/facebookresearch/jps)、AlphaZe* | 子博弈求解、学习抽象做 lookahead、CFR + gadget subgame、多智能体联合策略搜索 | 均依赖大规模求解器/训练；本项目保留为后续方向 |
+
+本机只有 Apple M4 Pro 的 CPU 与集成 GPU，无法运行 DeepJunqi/Siguozero/Ataraxos
+的 PyTorch/CUDA 训练，也没有兼容本项目规则与动作空间的预训练权重；本轮不引入
+PyTorch/CUDA 依赖。调研后选择了成本最低、最可能立刻生效的一条：
+**Ataraxos/DeepJunqi 都强调信念模型应训练于最终策略自对弈轨迹的每个局面，而
+旧的自对弈信念模型（`learn.rs::collect_samples`）只采终局幸存子**，训练分布与
+中局读子明显不一致。
+
+### 2. 新实验：全过程自对弈轨迹信念训练
+
+实现：`LearnCfg.every` 控制自对弈每隔 N 手采一次 `collect_present_samples`，
+终局仍采一次；`junqi-burn --source selfplay --every N`、`seq --source selfplay
+--every N`（供序列模型后续对照）与 `junqi-cli learn --every N` 均可配置；
+`junqi-burn --eval-model PATH` 可在同一留出集上评估已有模型。新模型导出为
+`models/belief-mid.txt`（48→128→64→12，15,308 参数），消融别名
+`pimc2bm`（d2s4 + guard=1，对应 `pimc2b`）、`pimc_bm`（规范参数 + guard=128）与
+旧模型规范对照 `pimc_b4`。
+
+数据：四国自对弈 4,000 局（d1s2，每 10 手采样）得 **2,691,095** 训练样本；
+500 局留出得 **339,905** 测试样本（生成 7 秒）。训练 lr=3e-4、batch=512、
+12 轮约 70 秒（CPU/M4 Pro）。lr=1e-3 在 4 轮后开始发散（NLL 从 1.35 涨到
+7.62），与之前自对弈训练观察一致。
+
+同一留出集（30,000 子集 / 全集）上的读子对比：
+
+| 模型 | 子集 top-1 | 子集 NLL | 全集 top-1 | 全集 NLL |
+| --- | --- | --- | --- | --- |
+| 旧终局模型 `models/belief-four.txt` | 0.4303 | 1.4094 | — | — |
+| 全过程模型 `models/belief-mid.txt` | **0.4389** | **1.3469** | **0.4463** | **1.3298** |
+
+中局分布上 top-1 提高约 0.9 个百分点、NLL 明显下降；模型对中局暗子的概率
+校准更准。注意这不是终局幸存子上的旧 0.557 指标，分布不同，不能直接横比。
+
+### 3. 四国组队强度对照
+
+暗棋成对局、同 d2s4、同布阵，仅替换 A 队四国信念模型（`pimc2bm` vs
+`pimc2b`，两者 guard=1）：
+
+| 种子 | 局数 | A 胜-和-负 | A 得分 |
+| --- | --- | --- | --- |
+| 101 | 80 | 34-13-33 | 0.506 |
+| 101 | 400 | **209-61-130** | **0.599** |
+| 777 | 400 | **208-68-124** | **0.605** |
+| 合并 | 800 | 417-129-254 | **0.602** |
+
+合并 800 局得分 **0.602**（标准误约 0.018），是明确的正增益。规范参数
+（guard=128）下，改成默认前的 `pimc_bm` vs 旧模型 `pimc` 跑 100 局种子 101
+为 **50-9-41 = 0.545**（样本较小，方向一致；组合证据支持把全过程模型设为
+规范默认）。因此 `junqi-cli` 的 `pimc` 与 `junqi-server` 的四国默认模型改为
+优先加载 `models/belief-mid.txt`（缺失回退 `models/belief-four.txt`）；历史
+基线 `pimc2b` 仍加载旧的 `models/belief-four.txt`，可用 `pimc_b4` 复现规范
+默认的旧模型对照。
+
+复现：
+
+```bash
+./target/release/junqi-burn --source selfplay --games 4000 --val-games 500 \
+  --every 10 --epochs 12 --lr 0.0003 --batch 512 --h1 128 --h2 64 \
+  --eval-samples 30000 --eval-all --eval-model models/belief-four.txt \
+  --save models/belief-mid.txt
+./target/release/junqi-cli team --a pimc2bm --b pimc2b --games 400 --seed 101 --vis dark
+./target/release/junqi-cli team --a pimc --b pimc_b4 --games 100 --seed 101 --vis dark
+```
+
+### 4. 后续可落地方向（尚未实现）
+
+- **候选身份集合约束的信念训练**：按 DeepJunqi/Ataraxos 做法，在训练和
+  推理时只对当前席位信息集允许的候选兵种做条件 softmax，并把候选集合作为
+  输入；需要把 `prepare_beliefs_ext` 的硬约束按观察席位接入样本采集。
+- **走法/价值网络 + 测试时单步更新**：Ataraxos 的搜索是稳定策略/价值网络上
+  的 KL 正则单步更新，需先把四国自对弈 PPO/策略蒸馏做到可用的规模；本地
+  算力下优先继续改进信念表示和轻量搜索。
