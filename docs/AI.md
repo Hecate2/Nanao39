@@ -1516,3 +1516,57 @@ cargo build --release --workspace
 ./target/release/junqi-cli match --a pimc2p150 --b pimc2ph150 --map two --games 300 --seed 4242
 ./target/release/junqi-cli team --a pimc2 --b pimc2ph150 --games 30 --seed 900
 ```
+
+## 本轮（2026-12）：人工棋谱训练四国信念模型（默认关闭）
+
+### 1. 新增可复现实验通道
+
+新增 `crates/junqi-ai/src/human_belief.rs` 与 `junqi-cli human --train-belief`：
+按文件名顺序每 5 局留 1 局（800 训练 / 200 测试），用 `HumanRecord::drive_game`
+重放四国人工棋谱，在第 0、10、20… 手和每局末尾收集“公开特征 + 真实兵种”
+样本（`collect_present_samples`，与自对弈共用 48 维特征）。模型仍复用
+`BeliefModel::train_step`，可从头训练、从既有模型热启动（`--init`），也可混入
+自对弈样本（`--selfplay N --selfplay-weight W`）。测试集 203,716 个样本。
+
+### 2. 留出人工棋谱上的读子准确率
+
+| 模型 | top-1 | NLL |
+| --- | --- | --- |
+| 现有四国模型 `models/belief-four.txt` | 0.2106 | 5.1427 |
+| 两国模型 `models/belief-default.txt` | 0.2275 | 5.3146 |
+| 人工棋谱 h16（15 轮，lr 0.3） | **0.3928** | **1.7569** |
+| 人工棋谱 h24（15 轮，lr 0.3） | 0.3949 | 1.7506 |
+| 从四国模型热启动 h16（10 轮，lr 0.15） | 0.3833 | 1.7908 |
+| 人工 800 局 + 自对弈 6000 局×3 混合 h16 | 0.3856 | 1.8051 |
+
+这里的测试样本来自对局中途的所有在场棋子（含未移动子和己方/盟友棋子），
+和自对弈 `learn` 只在终局幸存子上算出的 0.557 不是同一分布，不能直接比大小；
+同一测试集上，人工训练把 top-1 从 0.21 提到 **0.39**，说明公开走法特征在人类
+对局里确实有很强的可读信号。
+
+### 3. 四国组队强度对照（不设默认）
+
+四国暗棋成对局，同 d2s4、guard=128、边路阵，只替换 A 队的四国信念模型；
+`pimc2b` 用现有自对弈四国模型，`pimc2bh` 用人工棋谱模型，种子 101，各 40 局：
+
+| A 队模型 | W-D-L | A 得分 |
+| --- | --- | --- |
+| 人工 h16 | 10-21-9 | 0.3625 |
+| 热启动 h16 | 11-22-7 | 0.3625 |
+| 人工 h24 | 14-22-4 | 0.4000 |
+| 混合（人工+自对弈） | 14-20-6 | 0.4250 |
+| 对照：自对弈四国模型 | — | 0.6000 左右（同族基线） |
+
+人工模型在机器人对局里明显变弱：它学到了人类布阵/走法的位置先验，而对手
+是机器人时这些先验不匹配。因此**不设为默认**，保留 `models/belief-human.txt`
+与消融别名 `pimc2bh` / `pimc_hb`。它更适合作为“对手是人类时读人”的候选，
+但缺少人类对战成对局验证，本轮不宣称棋力提升。
+
+复现：
+
+```bash
+./target/release/junqi-cli human --eval-belief --every 10
+./target/release/junqi-cli human --train-belief --every 10 --epochs 15 --lr 0.3 \
+  --hidden 16 --belief-out models/belief-human.txt
+./target/release/junqi-cli team --a pimc2bh --b pimc2b --games 40 --seed 101 --vis dark
+```
