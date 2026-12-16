@@ -16,8 +16,7 @@ const SEAT_COMPASS = ["北", "东", "南", "西"];
 const VIEW_TURN = [2, 1, 0, 3];
 const RESULTS = { move: "移动", win: "吃掉对手", lose: "被吃", both: "兑子", flag: "扛旗获胜" };
 const QUICK_MARKS = [
-  "司令", "军长", "师长", "旅长", "团长", "营长", "连长", "排长", "工兵",
-  "军旗", "炸弹", "地雷", "!", "?", "!!", "??",
+  "司", "军", "师", "旅", "团", "营", "连", "排", "兵", "旗", "炸", "雷", "!", "?",
 ];
 
 const S = {
@@ -27,7 +26,7 @@ const S = {
   setup: null, setupMode: false, swapIdx: null, setupMsg: "",
   busy: false,
   review: false, reviewPly: 0, reviewTimer: 0,
-  marks: {}, marksByPly: {}, markEdit: null, markSize: 2,
+  marks: {}, marksByPly: {}, markEdit: null, markSize: 3,
   anim: null, animRAF: 0, pollTimer: 0,
 };
 
@@ -919,7 +918,7 @@ function openMark(id, x, y) {
   if (piece.c) { toast("这枚棋子已经亮明，不需要标记"); return; }
   S.markEdit = id;
   const old = S.marks[id];
-  S.markSize = old ? old.s : 2;
+  S.markSize = old ? old.s : 3;
   $("markText").value = old ? old.t : "";
   $("markPiece").textContent = `（${seatPlain(piece.o)}）`;
   for (const b of document.querySelectorAll("#markPop [data-size]")) {
