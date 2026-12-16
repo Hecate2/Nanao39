@@ -14,5 +14,12 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 
+# The trainers link the whole Burn graph into one binary and are rebuilt far
+# more often than they are shipped. A single codegen unit makes that rebuild a
+# one-core, three-minute job; sixteen units let LLVM run in parallel without
+# touching the cached Burn rlibs (which keep the workspace-wide settings).
+[profile.release.package.junqi-burn]
+codegen-units = 16
+
 [profile.bench]
 inherits = "release"
