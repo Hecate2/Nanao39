@@ -515,6 +515,10 @@ fn run<B: AutodiffBackend>(
     }
     let mut optim = optim.init();
     let mut rng = junqi_core::Rng::new(20261216);
+    // Validation NLL turns up after a few epochs on the four-player map (more
+    // fresh data per epoch still overfits the fixed validation set), so the run
+    // keeps the best epoch instead of the last one.
+    let mut best: Option<(f32, BoardNet<B>)> = None;
     let t0 = Instant::now();
     for epoch in 1..=epochs {
         // Fresh positions every epoch: the generator takes about a second per
@@ -532,7 +536,8 @@ fn run<B: AutodiffBackend>(
         if train.len() > limit {
             train.truncate(limit);
         }
-        let data_s = t_gen.elapsed().as_secs_f64();        let mut order: Vec<usize> = (0..train.len()).collect();
+        let data_s = t_gen.elapsed().as_secs_f64();
+        let mut order: Vec<usize> = (0..train.len()).collect();
         rng.shuffle(&mut order);
         let mut loss_sum = 0.0f32;
         let mut reads = 0usize;
@@ -564,6 +569,9 @@ fn run<B: AutodiffBackend>(
         // whenever the backend is in autodiff mode: evaluate the plain module.
         let valid = model.valid();
         let (acc, nll, jraw, jbal) = evaluate(&valid, &test, n, batch, &device);
+        if best.as_ref().map(|(b, _)| nll < *b).unwrap_or(true) {
+            best = Some((nll, model.clone()));
+        }
         println!(
             "epoch {:>2}  loss {:.4}  top1 {:.4}  nll {:.4}  joint[{} | bal {}]  {:.1}s (data {:.1} train {:.1})",
             epoch,
@@ -576,6 +584,10 @@ fn run<B: AutodiffBackend>(
             data_s,
             train_s
         );
+    }
+    if let Some((nll, m)) = best {
+        println!("keeping the best held-out epoch (nll {:.4})", nll);
+        model = m;
     }
     // Per-piece baseline on the same held-out samples: the deployed model and
     // the same balancing pass, so the only variable is board context.

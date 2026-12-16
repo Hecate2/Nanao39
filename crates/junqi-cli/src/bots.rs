@@ -158,6 +158,20 @@ pub(crate) fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
             b.belief_joint = b.board_four.is_none();
             Box::new(b)
         }
+        // The pre-board four-player default: canonical shell, `belief-mid`, no
+        // board model. Kept so the default change can be re-measured on fresh
+        // seeds without relying on the d2s4 shell.
+        "pimc_mid" => {
+            let mut b = PimcBot::new(seed, w, 3, 8);
+            b.depth_four = 3;
+            b.samples_four = 4;
+            b.belief_guard = DEFAULT_BELIEF_GUARD;
+            set_models(&mut b, 1.0);
+            if let Some(m) = load_model("models/belief-mid.txt") {
+                b.model_four = Some(m);
+            }
+            Box::new(b)
+        }
         // Canonical settings with the candidate-set conditional belief models
         // (`belief-cond-two` on the two-player map, `belief-cond` on the four).
         // Same inference cost; the A/B that decides whether they become the
@@ -425,6 +439,20 @@ pub(crate) fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
                 &std::env::var("JUNQI_BOARD4").unwrap_or_else(|_| "models/board-four.txt".into()),
             );
             b.belief_mix = 0.5;
+            b.belief_lr = 1.0;
+            Box::new(b)
+        }
+        // Same as `pimc2bo` but with the board model trained on d2s4 self-play
+        // positions (the shell it is tested in) instead of d1s2. Offline it is
+        // better than the d1s2 model, but the two held-out sets differ, so the
+        // only honest comparison is this match.
+        "pimc2bod" => {
+            let mut b = PimcBot::new(seed, w, 2, 4);
+            set_models(&mut b, 0.0);
+            b.board = load_board(
+                &std::env::var("JUNQI_BOARD").unwrap_or_else(|_| "models/board-two.txt".into()),
+            );
+            b.board_four = load_board("models/board-four-d2.txt");
             b.belief_lr = 1.0;
             Box::new(b)
         }
