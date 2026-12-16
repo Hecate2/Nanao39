@@ -1,6 +1,7 @@
 # AI：算法、实验与结论
 
-全部实验只在本机 CPU 上跑：没有 GPU，没有大规模自对弈。
+除特别注明外，实验在本机 CPU 上跑；Burn 实验同时测了本机集成 GPU（Metal）
+与 CPU（见文末），两者都受限于小规模自对弈数据。
 
 ## 评测方法（先看这一节）
 
@@ -1569,4 +1570,76 @@ cargo build --release --workspace
 ./target/release/junqi-cli human --train-belief --every 10 --epochs 15 --lr 0.3 \
   --hidden 16 --belief-out models/belief-human.txt
 ./target/release/junqi-cli team --a pimc2bh --b pimc2b --games 40 --seed 101 --vis dark
+```
+
+## 本轮（2026-12）：Burn 双隐层更大信念模型与 CPU/集成 GPU 对照（默认不变）
+
+新增独立 crate `crates/junqi-burn`（依赖 `burn 0.20.1`，启用 `ndarray` CPU、
+`wgpu` 集成 GPU 与 `autodiff`），训练 48 维公开轨迹特征上的双隐层 MLP
+（`48 -> h1 -> h2 -> 12`，ReLU + Adam）。权重导出为 `BeliefModel` 的第 3 种
+文本格式（`3 <h1> <h2>`），推理仍用无外部依赖的纯 Rust 前向，搜索路径不引入
+Burn。支持人类棋谱（`--source human`）与四国自对弈（`--source selfplay`）两种
+数据源，并可用 `--save` 导出模型。
+
+### 1. 集成 GPU 与 CPU 速度对照
+
+本机为 Apple M4 Pro（14 核，WGPU 走 Metal 集成 GPU）。同一份 200 局人工
+训练集（197,375 样本）、1 个 epoch、batch=1024：
+
+| 模型 | CPU (NdArray) | 集成 GPU (WGPU/Metal) |
+| --- | --- | --- |
+| 48→128→64→12（15,308 参数） | 0.32 s | 7.68 s |
+| 48→512→256→12（159,500 参数） | 1.42 s | 10.01 s |
+
+小 MLP 上 WGPU 的每批调度/同步开销远高于矩阵计算，CPU 快 7～24 倍，因此
+`junqi-burn` 默认用 CPU，同时保留 `--backend gpu`（WGPU 可自动使用其他机器
+上的 Apple Metal 与 Intel/AMD Vulkan 集成显卡）。
+
+### 2. 留出数据上的读子准确率
+
+人工棋谱（800 训练 / 200 测试局，每 10 手采样，测试集 203,716 样本）：
+
+| 模型 | top-1 | NLL |
+| --- | --- | --- |
+| 原有 h16 单隐层 `models/belief-human.txt` | 0.3928 | 1.7569 |
+| Burn 双隐层 h128×64 | 0.3976 | 1.7450 |
+| Burn 双隐层 h256×128 | 0.3985 | 1.7512 |
+
+双隐层略优于单隐层（+0.005 左右），但容量再翻倍几乎不再涨，说明 48 维浅层
+特征已接近上限（训练/测试 NLL 差距也显示更大模型开始过拟合）。
+
+四国自对弈（40,000 局训练 / 552,336 样本，留出 1,000 局 / 14,134 样本）：
+Burn h128×64、lr=3e-4（lr=1e-3 在 10 轮后发散，loss 从 1.05 升到 1.5）最终
+留出 top-1 **0.554**、NLL 1.063，与原有 h16 单隐层（约 0.557）在同一噪声
+范围内，没有明显提升。
+
+### 3. 四国组队强度对照（不设默认）
+
+暗棋成对 80 局、种子 101，只替换 A 队四国信念模型（`pimc2b` 基础配置；
+`pimc2bhu` 对 `pimc2bh` 的 guard=128 配置）：
+
+| 对局 | A 胜-和-负 | A 得分 |
+| --- | --- | --- |
+| Burn 自对弈模型 `pimc2bu` vs 现有四国模型 `pimc2b` | 33-10-37 | 0.475 |
+| Burn 人工模型 `pimc2bhu` vs 原人工 h16 `pimc2bh` | 29-14-37 | 0.450 |
+
+两组都不优于原模型，差距在 80 局噪声范围内或略差。结论：**更大 MLP 没有
+带来可测量的棋力提升，不改为默认**；新增 `models/belief-burn.txt`、
+`models/belief-human-burn.txt` 和消融别名 `pimc2bu` / `pimc_bu` / `pimc2bhu` /
+`pimc_hbu`，保留可复现通道。下一步若继续提升，需要更强输入表示（序列/图
+编码公开走法历史）或更强的搜索/训练目标，而不是只加宽 MLP。
+
+复现：
+
+```bash
+cargo build --release -p junqi-burn
+./target/release/junqi-burn --source human --epochs 15 --lr 0.001 --batch 512 \
+  --h1 128 --h2 64 --eval-samples 20000 --eval-all --save models/belief-human-burn.txt
+./target/release/junqi-burn --source selfplay --games 40000 --val-games 1000 \
+  --epochs 30 --lr 0.0003 --batch 512 --h1 128 --h2 64 --eval-all \
+  --save models/belief-burn.txt
+./target/release/junqi-burn --source human --max-games 200 --epochs 1 \
+  --backend gpu --h1 512 --h2 256 --batch 2048 --eval-samples 5000
+./target/release/junqi-cli team --a pimc2bu --b pimc2b --games 80 --seed 101 --vis dark
+./target/release/junqi-cli team --a pimc2bhu --b pimc2bh --games 80 --seed 101 --vis dark
 ```
