@@ -21,6 +21,9 @@ fn human_layout_pool() -> Option<Arc<junqi_ai::LayoutPool>> {
 fn with_belief(mut b: PimcBot) -> PimcBot {
     b.belief_guard = DEFAULT_BELIEF_GUARD;
     b.layout_pool = human_layout_pool();
+    // The learned prior also chooses the flag HQ and mine squares (fair
+    // matches: 0.539 four-player / 0.525 two-player vs uniform placement).
+    b.belief_flag_mine = true;
     // Two-player map: the conditional-softmax per-piece model. v3 is trained
     // on human-layout selfplay (fair canonical 400 games: 0.63 vs the old
     // default), so it also turns on human opening layouts on the two-player

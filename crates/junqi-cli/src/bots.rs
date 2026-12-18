@@ -200,6 +200,7 @@ pub(crate) fn canonical_board_file_layout(
     b.world_beta = beta;
     if human_layout {
         b.layout_pool = human_layout_pool();
+        b.layout_pool_two = true;
     }
     Box::new(b)
 }
@@ -383,6 +384,11 @@ fn canonical_pimc_opts(seed: u64, v3: bool) -> Box<dyn Bot> {
     // the v3 model above, 0.63 over 400 canonical games vs the old default.
     b.layout_pool = human_layout_pool();
     b.layout_pool_two = v3;
+    // Let the learned prior also place the flag HQ and mines. Fair matches
+    // (human layouts) vs the same bot without it: 0.539 over 1400 four-player
+    // games and 0.525 over 1200 two-player games, every seed positive.
+    // `pimc_prev` keeps the old behaviour for A/B.
+    b.belief_flag_mine = v3;
     Box::new(b)
 }
 
