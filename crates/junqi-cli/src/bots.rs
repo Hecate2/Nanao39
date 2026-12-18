@@ -241,6 +241,9 @@ pub(crate) fn four_per_piece_bot(
     }
     b.belief_cond = cond;
     b.belief_joint = true;
+    if human_layout {
+        b.layout_pool = human_layout_pool();
+    }
     Box::new(b)
 }
 

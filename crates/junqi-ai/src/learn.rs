@@ -14,7 +14,7 @@ use junqi_core::*;
 use crate::belief::{
     collect_present_samples, collect_samples, BeliefModel, Sample, ALL_CODES_MASK, NFEAT,
 };
-use crate::bot::{Bot, PimcBot};
+use crate::bot::{Bot, LayoutPool, PimcBot};
 use crate::eval::Weights;
 
 #[derive(Clone)]
@@ -37,6 +37,11 @@ pub struct LearnCfg {
     /// cheap, so writing every one just adds needless I/O; a long run still
     /// gets resumable checkpoints every N epochs.
     pub checkpoint_every: u32,
+    /// Optional human four-player layout pool used during self-play. When set,
+    /// each seat uses a pool template with probability `layout_mix`, otherwise
+    /// the default flag-defending generator.
+    pub layout_pool: Option<Arc<LayoutPool>>,
+    pub layout_mix: f32,
 }
 
 impl Default for LearnCfg {
@@ -53,6 +58,8 @@ impl Default for LearnCfg {
             max_ply: 400,
             every: 0,
             checkpoint_every: 20,
+            layout_pool: None,
+            layout_mix: 0.0,
         }
     }
 }
@@ -95,6 +102,18 @@ fn accuracy(model: &BeliefModel, xs: &[[f32; NFEAT]], ys: &[u8], masks: &[u16]) 
 /// one bot per active seat; before this fix only seats 0 and 2 had pieces and
 /// on the four-player board those are teammates, so no real team game was
 /// ever played.
+/// Let a four-player bot sample from the configured human layout pool with
+/// probability `layout_mix`. Uses the game RNG, so layouts stay deterministic.
+pub(crate) fn attach_layout(cfg: &LearnCfg, bot: &mut PimcBot, rng: &mut Rng) {
+    if cfg.map == MapKind::Four && cfg.layout_mix > 0.0 {
+        if let Some(pool) = &cfg.layout_pool {
+            if rng.unit() < cfg.layout_mix {
+                bot.layout_pool = Some(pool.clone());
+            }
+        }
+    }
+}
+
 fn selfplay_one(
     cfg: &LearnCfg,
     board: &Arc<Board>,
@@ -123,6 +142,7 @@ fn selfplay_one(
         // The games themselves run in parallel, so one bot must stay single
         // threaded.
         bot.threads = 1;
+        attach_layout(cfg, &mut bot, &mut rng);
         Some(bot)
     });
     for p in 0..4usize {

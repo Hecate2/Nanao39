@@ -117,6 +117,16 @@ fn load_selfplay(args: &[String]) -> (Vec<Sample>, Vec<Sample>) {
         "two" => MapKind::Two,
         _ => MapKind::Four,
     };
+    let layout_mix: f32 = num(args, "--layout-mix", 0.0f32);
+    let layout_path = arg(args, "--layout-pool", "models/layout-human.txt");
+    let layout_pool = if layout_mix > 0.0 {
+        std::fs::read_to_string(&layout_path)
+            .ok()
+            .and_then(|t| junqi_ai::load_layout_pool(&t))
+            .map(Arc::new)
+    } else {
+        None
+    };
     let cfg = LearnCfg {
         games,
         depth,
@@ -124,6 +134,8 @@ fn load_selfplay(args: &[String]) -> (Vec<Sample>, Vec<Sample>) {
         every,
         map,
         seed,
+        layout_pool,
+        layout_mix,
         ..Default::default()
     };
     let t0 = Instant::now();

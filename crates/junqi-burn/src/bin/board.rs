@@ -626,6 +626,19 @@ fn main() {
     let every: u32 = num(&args, "--every", 12u32);
     let depth: u32 = num(&args, "--depth", 1u32);
     let samples: u32 = num(&args, "--samples", 2u32);
+    let layout_mix: f32 = num(&args, "--layout-mix", 0.0f32);
+    let layout_path = arg(&args, "--layout-pool", "models/layout-human.txt");
+    let layout_pool = if layout_mix > 0.0 {
+        std::fs::read_to_string(&layout_path)
+            .ok()
+            .and_then(|t| junqi_ai::load_layout_pool(&t))
+            .map(std::sync::Arc::new)
+    } else {
+        None
+    };
+    if layout_mix > 0.0 && layout_pool.is_none() {
+        eprintln!("cannot load layout pool {}", layout_path);
+    }
     let cfg = LearnCfg {
         games,
         every,
@@ -633,6 +646,8 @@ fn main() {
         samples,
         map,
         seed: 20261216,
+        layout_pool,
+        layout_mix,
         ..Default::default()
     };
     let n = if map == MapKind::Two { 60 } else { 129 };

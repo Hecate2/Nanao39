@@ -12,7 +12,7 @@ use junqi_core::*;
 
 use crate::bot::{Bot, PimcBot};
 use crate::eval::Weights;
-use crate::learn::LearnCfg;
+use crate::learn::{attach_layout, LearnCfg};
 
 /// Features per square token.
 ///
@@ -215,11 +215,12 @@ fn collect_range(cfg: &LearnCfg, from: u32, to: u32) -> Vec<BoardSample> {
     for gi in from..to {
         let mut g = Game::with_seats(board.clone(), Visibility::Dark, seats);
         let mut rng = Rng::new(cfg.seed ^ (gi as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let mut bots: Vec<Box<dyn Bot>> = (0..seat_list.len())
+        let mut bots: Vec<PimcBot> = (0..seat_list.len())
             .map(|i| {
                 let mut b = PimcBot::new(cfg.seed + gi as u64 * 8 + i as u64, w.clone(), cfg.depth, cfg.samples);
                 b.threads = 1;
-                Box::new(b) as Box<dyn Bot>
+                attach_layout(cfg, &mut b, &mut rng);
+                b
             })
             .collect();
         for (k, &s) in seat_list.iter().enumerate() {

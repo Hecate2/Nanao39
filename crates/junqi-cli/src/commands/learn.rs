@@ -19,6 +19,8 @@ pub(crate) fn learn(args: &[String]) {
         max_ply: 400,
         every: num(args, "--every", 0u32),
         checkpoint_every: num(args, "--checkpoint", 20u32),
+        layout_pool: None,
+        layout_mix: 0.0,
     };
     println!(
         "learn map={} games={} epochs={} lr={} depth={} samples={} hidden={}",
