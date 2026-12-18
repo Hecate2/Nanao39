@@ -2205,3 +2205,5 @@ JUNQI_THREADS=1 ./target/release/junqi-cli team --a pimc_s16 --b pimc_fast_d3_s4
 - 军旗/地雷落位先验 `pimc_fast_s16_fm` vs `pimc_fast_s16`：86-85-29 = **0.502**，中性，不采用。
 - 更大棋盘模型 d192 `pimc_fast_s16_alt` vs `pimc_fast_s16`：79-92-29 = **0.468**，
   离线更好但公平对局更差，确认不采用大 d192 模型。
+- 更强护旗结构先验 `pimc_fast_s16_g256` vs `pimc_fast_s16`（guard 256 vs 128）：
+  86-90-24 = **0.490**，中性，保持 guard 128。
