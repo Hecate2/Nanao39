@@ -122,18 +122,23 @@ impl PimcBot {
                 have = true;
             }
             if let Some(model) = model {
-                let f = features(g, g.owner[i], i as u32);
-                let cond = self.belief_cond
-                    || (self.belief_cond_two && g.b.kind == MapKind::Two);
-                let pm = if cond {
-                    let mask = candidate_mask(g, &f, i as u32);
-                    model.posterior_mask(&f, mask)
-                } else {
-                    model.posterior(&f, &avail_all)
-                };
                 let w = if have { self.belief_mix } else { 1.0 };
-                for c in 1..NUM_CODES {
-                    p[c] += pm[c] * w;
+                // Board-only prior (belief_mix = 0): adding 0 * per-piece
+                // posterior cannot change `p`, so skip the feature replay and
+                // model forward for every hidden square.
+                if w != 0.0 {
+                    let f = features(g, g.owner[i], i as u32);
+                    let cond = self.belief_cond
+                        || (self.belief_cond_two && g.b.kind == MapKind::Two);
+                    let pm = if cond {
+                        let mask = candidate_mask(g, &f, i as u32);
+                        model.posterior_mask(&f, mask)
+                    } else {
+                        model.posterior(&f, &avail_all)
+                    };
+                    for c in 1..NUM_CODES {
+                        p[c] += pm[c] * w;
+                    }
                 }
                 have = true;
             }

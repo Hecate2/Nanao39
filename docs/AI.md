@@ -2160,3 +2160,34 @@ Neural Engine，但它的 README 写明 **“Doesn't work: training (no autograd
    下次开始前先运行规范 d3 壳的 s8/s16 fair 确认；然后清理已证伪的实验开关
    （`belief_pow`/`world_beta`/`belief_flag_mine` 待定）并简化 `bots.rs` 的
    临时筛选别名。
+
+### 2026-12-18 轮：四国采样 4→16 公平对照确认，设为默认
+
+规范 d3 壳（`depth_four=3`、`guard=128`、`board-four`、暗棋）与旧默认 `pimc`
+进行 `--fair` 成对对照，唯一差异是四国采样数 4→16（`pimc_s16`）：
+
+| 种子 | 局数 | 16 采样胜-和-负 | 得分 |
+| --- | --- | --- | --- |
+| 101 | 200 | 111-66-23 | 0.613 |
+| 777 | 200 | 119-56-25 | **0.658** |
+| 合计 | 400 | 230-122-48 | **0.635** |
+
+约 5.5σ 的正增益，与 fast d2s4 壳的 0.543/0.570（s8 vs s4，600 局）和
+0.647（s16 vs s4，200 局 seed101）方向一致。s32 vs s16 在 fast 壳 40 局
+seed101 为 19-18-3 = 0.512，暂未见继续加采样的明显收益（2 倍开销）。
+四国 CLI `pimc` 与服务端 `master` 的 `samples_four` 由 4 改为 **16**；
+历史别名保留以便逐局回退（`pimc_fast_d3_s4` 等价旧默认，`pimc_s16` 等价
+新默认）。四国 `.trae-tmp/logs/canon_s16_101.log` 与 `canon_s16_777.log`
+保存了原始日志。
+
+顺带清理：`prior_table` 在整盘先验已存在且 `belief_mix == 0` 时不再无谓地
+为每个暗子重算逐子特征和逐子模型前向（乘积为 0），结果不变、每步更快。
+
+复现：
+
+```bash
+JUNQI_THREADS=1 ./target/release/junqi-cli team --a pimc_s16 --b pimc_fast_d3_s4 \
+  --games 200 --seed 101 --vis dark --jobs 14 --fair
+```
+
+（旧默认对照等价于 `pimc_fast_d3_s4`；本次实验使用的是改动前的 `pimc`。）

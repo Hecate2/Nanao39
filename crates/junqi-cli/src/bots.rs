@@ -302,7 +302,7 @@ pub(crate) fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
         "pimc2" => Box::new(PimcBot::new(seed, w, 2, 4)),
         "pimc3" => Box::new(PimcBot::new(seed, w, 3, 2)),
         // Canonical default: depth 3 with 8 samples on the two-player map and
-        // depth 3 with 4 on the four-player one, forward flag-defending layout
+        // depth 3 with 16 on the four-player one, forward flag-defending layout
         // on both maps, the trained belief model if present, and the strong
         // structural guard prior (`DEFAULT_BELIEF_GUARD`). `pimc3s8` is the
         // same without the map override/model/guard; `pimc2` is the old
@@ -311,7 +311,12 @@ pub(crate) fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
         "pimc" => {
             let mut b = PimcBot::new(seed, w, 3, 8);
             b.depth_four = 3;
-            b.samples_four = 4;
+            // 4 -> 16 samples: canonical d3 shell fair matches 0.613/0.658
+            // over two seed-101/777 200-game runs (400 games, 230-122-48 =
+            // 0.635); fast d2 shell gave 0.647/0.561. More samples stabilise
+            // the average over sampled worlds enough to be the largest
+            // search-side gain measured so far.
+            b.samples_four = 16;
             b.belief_guard = DEFAULT_BELIEF_GUARD;
             set_models(&mut b, 1.0);
             // Canonical default: conditional softmax per-piece model on the

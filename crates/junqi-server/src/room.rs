@@ -236,14 +236,14 @@ impl Room {
         match self.seats[seat].profile.as_str() {
             "easy" => Box::new(GreedyBot::new(seed, w)),
             "hard" => Box::new(with_belief(PimcBot::new(seed, w, 2, 4))),
-            // Depth 3 on both maps (4 samples on the four-player map) with
-            // the trained belief model. On an M4 Pro this is about 16 ms/move
-            // on the two-player map and 22 ms/move on the four-player map
-            // with all cores; ~100 ms with two threads.
+            // Depth 3 on both maps (16 samples on the four-player map) with
+            // the trained belief model. The four-player sample count matches
+            // the CLI default: 4 -> 16 scored 0.613/0.658 in two 200-game
+            // fair canonical-shell matches (0.635 over 400 games).
             "master" => {
                 let mut b = PimcBot::new(seed, w, 3, 8);
                 b.depth_four = 3;
-                b.samples_four = 4;
+                b.samples_four = 16;
                 Box::new(with_belief(b))
             }
             _ => Box::new(with_belief(PimcBot::new(seed, w, 2, 4))),
