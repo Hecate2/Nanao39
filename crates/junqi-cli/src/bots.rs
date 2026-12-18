@@ -257,6 +257,7 @@ pub(crate) fn two_cond_bot(
     pow: f32,
     beta: f32,
     model_path: Option<&str>,
+    human_layout: bool,
 ) -> Box<dyn Bot> {
     let mut b = PimcBot::new(seed, Weights::default(), 3, samples);
     b.depth_four = 3;
@@ -266,6 +267,10 @@ pub(crate) fn two_cond_bot(
     b.belief_flag_mine = flag_mine;
     b.belief_pow = pow;
     b.world_beta = beta;
+    if human_layout {
+        b.layout_pool = human_layout_pool();
+        b.layout_pool_two = true;
+    }
     let path = model_path.unwrap_or("models/belief-cond-two.txt");
     if let Some(m) = load_model(path) {
         b.model = Some(m);
@@ -328,6 +333,63 @@ pub(crate) fn model_guard_ally_turns_bot(seed: u64, guard: f32) -> Box<dyn Bot> 
     Box::new(b)
 }
 
+/// Canonical default bot for both maps.
+pub(crate) fn canonical_pimc(seed: u64) -> Box<dyn Bot> {
+    canonical_pimc_opts(seed, true)
+}
+
+/// `v3 == true` is the current default: human-layout-trained two-player model
+/// (`belief-cond-two-v3`) plus human opening layouts on both maps. `false`
+/// reproduces the previous default for A/B measurements.
+fn canonical_pimc_opts(seed: u64, v3: bool) -> Box<dyn Bot> {
+    let mut b = PimcBot::new(seed, Weights::default(), 3, 8);
+    b.depth_four = 3;
+    // 4 -> 16 samples: canonical d3 shell fair matches 0.613/0.658
+    // over two seed-101/777 200-game runs (400 games, 230-122-48 =
+    // 0.635); fast d2 shell gave 0.647/0.561. More samples stabilise
+    // the average over sampled worlds enough to be the largest
+    // search-side gain measured so far.
+    b.samples_four = 16;
+    b.belief_guard = DEFAULT_BELIEF_GUARD;
+    set_models(&mut b, 1.0);
+    // Two-player: conditional softmax per-piece model. `v3` was trained on
+    // human-layout selfplay; fair 400-game canonical matches: v3+human layout
+    // vs previous default 0.63, and vs old model + human layout 0.60.
+    let two_path = if v3 {
+        "models/belief-cond-two-v3.txt"
+    } else {
+        "models/belief-cond-two.txt"
+    };
+    if let Some(m) = load_model(two_path).or_else(|| load_model("models/belief-cond-two.txt")) {
+        b.model = Some(m);
+        b.belief_cond_two = true;
+    }
+    if let Some(m) = load_model("models/belief-mid.txt") {
+        b.model_four = Some(m);
+    }
+    // Four-player only: the whole-board Transformer is stronger than
+    // any per-piece model on the team map (0.582 over 1600 d2s4 games;
+    // 0.543 over 480 canonical games) and it already coordinates
+    // identities across squares, so the per-seat count balance adds
+    // nothing on top of it (0.601 vs 0.6025). Without the file the
+    // per-piece prior keeps the balance, which was worth +0.048 there.
+    b.board_four = load_board(
+        &std::env::var("JUNQI_BOARD4").unwrap_or_else(|_| "models/board-four.txt".into()),
+    );
+    b.belief_joint = b.board_four.is_none();
+    // Human opening layouts on both maps (the per-camp geometry and setup
+    // rules are identical). Four-player: fair canonical 100 games 97-1-2 =
+    // 0.980 vs the flag-defending generator. Two-player: same templates with
+    // the v3 model above, 0.63 over 400 canonical games vs the old default.
+    b.layout_pool = human_layout_pool();
+    b.layout_pool_two = v3;
+    Box::new(b)
+}
+
+fn canonical_pimc_prev(seed: u64) -> Box<dyn Bot> {
+    canonical_pimc_opts(seed, false)
+}
+
 pub(crate) fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
     let w = Weights::default();
     match kind {
@@ -343,44 +405,10 @@ pub(crate) fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
         // same without the map override/model/guard; `pimc2` is the old
         // depth-2 reference every historical ablation in docs/AI.md is
         // measured against (`PimcBot::new` keeps guard 1.0 for that reason).
-        "pimc" => {
-            let mut b = PimcBot::new(seed, w, 3, 8);
-            b.depth_four = 3;
-            // 4 -> 16 samples: canonical d3 shell fair matches 0.613/0.658
-            // over two seed-101/777 200-game runs (400 games, 230-122-48 =
-            // 0.635); fast d2 shell gave 0.647/0.561. More samples stabilise
-            // the average over sampled worlds enough to be the largest
-            // search-side gain measured so far.
-            b.samples_four = 16;
-            b.belief_guard = DEFAULT_BELIEF_GUARD;
-            set_models(&mut b, 1.0);
-            // Canonical default: conditional softmax per-piece model on the
-            // two-player map (measured 0.540 over 600 canonical games against
-            // the old unconditional default), midgame-trajectory model on four.
-            // Historical baselines through `model_bot` keep their own files.
-            if let Some(m) = load_model("models/belief-cond-two.txt") {
-                b.model = Some(m);
-                b.belief_cond_two = true;
-            }
-            if let Some(m) = load_model("models/belief-mid.txt") {
-                b.model_four = Some(m);
-            }
-            // Four-player only: the whole-board Transformer is stronger than
-            // any per-piece model on the team map (0.582 over 1600 d2s4 games;
-            // 0.543 over 480 canonical games) and it already coordinates
-            // identities across squares, so the per-seat count balance adds
-            // nothing on top of it (0.601 vs 0.6025). Without the file the
-            // per-piece prior keeps the balance, which was worth +0.048 there.
-            b.board_four = load_board(
-                &std::env::var("JUNQI_BOARD4").unwrap_or_else(|_| "models/board-four.txt".into()),
-            );
-            b.belief_joint = b.board_four.is_none();
-            // Human opening layouts (four-player): fair canonical 100 games
-            // 97-1-2 = 0.980 vs the flag-defending generator; fast s16 fair
-            // 173-14-13 = 0.897 (seed 101) and 179-11-10 = 0.920 (seed 777).
-            b.layout_pool = human_layout_pool();
-            Box::new(b)
-        }
+        "pimc" => canonical_pimc(seed),
+        // The previous canonical default (before human layouts + retrained
+        // two-player model), kept as the A/B baseline on fresh seeds.
+        "pimc_prev" => canonical_pimc_prev(seed),
         // The pre-board four-player default: canonical shell, `belief-mid`, no
         // board model. Kept so the default change can be re-measured on fresh
         // seeds without relying on the d2s4 shell.
@@ -761,13 +789,15 @@ pub(crate) fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
         // `_lr<percent>`, `_g<guard>`, `_fm`, `_s<samples>`, `_pt<percent>`,
         // `_wb<percent>`, `_alt` (JUNQI_BELIEF_TWO_ALT).
         k if k == "tw" || k.starts_with("tw_") => {
-            let (mut lr, mut guard, mut fm, mut pow, mut beta, mut samples, mut alt) =
-                (1.0f32, DEFAULT_BELIEF_GUARD, false, 0.0f32, 0.0f32, 8u32, false);
+            let (mut lr, mut guard, mut fm, mut pow, mut beta, mut samples, mut alt, mut hl) =
+                (1.0f32, DEFAULT_BELIEF_GUARD, false, 0.0f32, 0.0f32, 8u32, false, false);
             for tag in k[2..].split('_').filter(|s| !s.is_empty()) {
                 if tag == "fm" {
                     fm = true;
                 } else if tag == "alt" {
                     alt = true;
+                } else if tag == "hl" {
+                    hl = true;
                 } else if let Some(v) = tag.strip_prefix("lr") {
                     lr = v.parse::<u32>().unwrap_or(100) as f32 / 100.0;
                 } else if let Some(v) = tag.strip_prefix("g") {
@@ -785,7 +815,7 @@ pub(crate) fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
             } else {
                 None
             };
-            two_cond_bot(seed, lr, guard, fm, samples, pow, beta, path.as_deref())
+            two_cond_bot(seed, lr, guard, fm, samples, pow, beta, path.as_deref(), hl)
         }
         // Canonical pimc with the belief prior also choosing flag HQ / mines.
         "pimc_fm" => canonical_default_opts(seed, 1.0, DEFAULT_BELIEF_GUARD, true, false),

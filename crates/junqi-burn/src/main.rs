@@ -294,6 +294,10 @@ fn run<B: AutodiffBackend>(args: &[String], train: &[Sample], test: &[Sample], d
         nll0
     );
     let t_start = Instant::now();
+    // Held-out NLL can drift up after a few epochs (the two-player run with a
+    // larger net oscillated between 1.180 and 1.193), so keep the best epoch
+    // rather than whatever happens to be last.
+    let mut best: Option<(f64, Mlp<B>)> = None;
     for epoch in 1..=epochs {
         let t0 = Instant::now();
         rng.shuffle(&mut idx);
@@ -320,6 +324,9 @@ fn run<B: AutodiffBackend>(args: &[String], train: &[Sample], test: &[Sample], d
             nb += 1;
         }
         let (acc, nll) = evaluate(&model, eval_slice, eval_batch, device);
+        if best.as_ref().map(|(b, _)| nll < *b).unwrap_or(true) {
+            best = Some((nll, model.clone()));
+        }
         println!(
             "epoch {:>3}  loss {:.4}  top1 {:.4}  nll {:.4}  {:.2}s",
             epoch,
@@ -330,6 +337,15 @@ fn run<B: AutodiffBackend>(args: &[String], train: &[Sample], test: &[Sample], d
         );
     }
     let (acc, nll) = evaluate(&model, eval_slice, eval_batch, device);
+    let (acc, nll) = match best {
+        Some((bnll, bm)) if bnll < nll => {
+            println!("keeping the best held-out epoch (nll {:.4} vs {:.4})", bnll, nll);
+            let (a, n) = evaluate(&bm, eval_slice, eval_batch, device);
+            model = bm;
+            (a, n)
+        }
+        _ => (acc, nll),
+    };
     let save = arg(args, "--save", "");
     if !save.is_empty() {
         let out = export::to_belief_model(&model, h1, h2);

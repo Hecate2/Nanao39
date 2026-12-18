@@ -170,6 +170,11 @@ pub struct PimcBot {
     /// Optional pool of human four-player layouts (local camp cells). When
     /// set, `layout` samples one template (and mirrors it with p=0.5).
     pub layout_pool: Option<Arc<LayoutPool>>,
+    /// Also use `layout_pool` on the two-player map. The per-camp geometry and
+    /// setup rules are identical on both maps, so the same human templates are
+    /// legal there; off by default so historical two-player bots keep the
+    /// flag-defending generator.
+    pub layout_pool_two: bool,
     /// Temperature for sampling among layout candidates. 0 = always take the
     /// best (deterministic, and thus predictable); higher = softmax sampling
     /// that keeps a mix of strong layouts so the opponent cannot learn a fixed
@@ -283,6 +288,7 @@ impl PimcBot {
             setup_strength: 0.0,
             layout_tries: 5,
             layout_pool: None,
+            layout_pool_two: false,
             layout_temp: 0.0,
             conceal: 0.0,
             policy_temp: 0.0,
@@ -796,7 +802,7 @@ impl Bot for PimcBot {
 
     /// Sample a few layouts and keep the one with the best structure.
     fn layout(&mut self, b: &Board, seat: u8, rng: &mut Rng) -> Vec<(u32, u8)> {
-        if b.kind == MapKind::Four {
+        if b.kind == MapKind::Four || self.layout_pool_two {
             if let Some(pool) = &self.layout_pool {
                 if !pool.is_empty() {
                     return layout::sample_layout_pool(pool, b, seat, rng);

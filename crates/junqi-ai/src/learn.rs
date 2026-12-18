@@ -102,13 +102,14 @@ fn accuracy(model: &BeliefModel, xs: &[[f32; NFEAT]], ys: &[u8], masks: &[u16]) 
 /// one bot per active seat; before this fix only seats 0 and 2 had pieces and
 /// on the four-player board those are teammates, so no real team game was
 /// ever played.
-/// Let a four-player bot sample from the configured human layout pool with
+/// Let a self-play bot sample from the configured human layout pool with
 /// probability `layout_mix`. Uses the game RNG, so layouts stay deterministic.
 pub(crate) fn attach_layout(cfg: &LearnCfg, bot: &mut PimcBot, rng: &mut Rng) {
-    if cfg.map == MapKind::Four && cfg.layout_mix > 0.0 {
+    if cfg.layout_mix > 0.0 {
         if let Some(pool) = &cfg.layout_pool {
             if rng.unit() < cfg.layout_mix {
                 bot.layout_pool = Some(pool.clone());
+                bot.layout_pool_two = cfg.map == MapKind::Two;
             }
         }
     }

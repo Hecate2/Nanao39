@@ -21,18 +21,30 @@ fn human_layout_pool() -> Option<Arc<junqi_ai::LayoutPool>> {
 fn with_belief(mut b: PimcBot) -> PimcBot {
     b.belief_guard = DEFAULT_BELIEF_GUARD;
     b.layout_pool = human_layout_pool();
-    // Two-player map: the conditional-softmax per-piece model, which beat the
-    // old unconditional default head to head (0.540 in canonical shell games).
-    if let Ok(text) = std::fs::read_to_string("models/belief-cond-two.txt") {
-        if let Some(m) = BeliefModel::load(&text) {
-            b.model = Some(Arc::new(m));
-            b.belief_cond_two = true;
-            b.belief_lr = 1.0;
+    // Two-player map: the conditional-softmax per-piece model. v3 is trained
+    // on human-layout selfplay (fair canonical 400 games: 0.63 vs the old
+    // default), so it also turns on human opening layouts on the two-player
+    // map (the per-camp geometry and setup rules are identical). Older installs
+    // fall back to cond-two, which expects the old defensive layouts.
+    let mut loaded = false;
+    for (path, v3) in [("models/belief-cond-two-v3.txt", true), ("models/belief-cond-two.txt", false)] {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if let Some(m) = BeliefModel::load(&text) {
+                b.model = Some(Arc::new(m));
+                b.belief_cond_two = true;
+                b.belief_lr = 1.0;
+                b.layout_pool_two = v3;
+                loaded = true;
+                break;
+            }
         }
-    } else if let Ok(text) = std::fs::read_to_string("models/belief-default.txt") {
-        if let Some(m) = BeliefModel::load(&text) {
-            b.model = Some(Arc::new(m));
-            b.belief_lr = 1.0;
+    }
+    if !loaded {
+        if let Ok(text) = std::fs::read_to_string("models/belief-default.txt") {
+            if let Some(m) = BeliefModel::load(&text) {
+                b.model = Some(Arc::new(m));
+                b.belief_lr = 1.0;
+            }
         }
     }
     // Prefer the midgame-trajectory four-player model; keep belief-four.txt
