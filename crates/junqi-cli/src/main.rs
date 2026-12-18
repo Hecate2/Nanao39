@@ -6,16 +6,20 @@ mod util;
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = args.first().cloned().unwrap_or_else(|| "help".into());
-    // One game at a time may use every core. The self-play generators already
-    // run many games in parallel, so their bots stay single threaded.
+    // One game at a time parallelises the sampled worlds and root moves of a
+    // single decision. Measured on M4 Pro (canonical pimc, depth 3, 16 samples,
+    // four-player): 1/2/4/7/14 threads = 675/387/265/318/420 ms per move -- more
+    // threads than 4 hurt from short-task and shared-reference contention, so
+    // the default is capped at 4. Self-play generators run many games in
+    // parallel instead and keep their own bots single threaded.
     if cmd != "learn" && cmd != "train" {
-        // JUNQI_THREADS overrides the core count, e.g. to leave cores free or
-        // to benchmark how a fixed budget scales with thread count.
+        // JUNQI_THREADS overrides the count, e.g. to leave cores free or to
+        // benchmark how a fixed budget scales with thread count.
         let threads = std::env::var("JUNQI_THREADS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&n| n > 0)
-            .unwrap_or_else(junqi_ai::progress::cores);
+            .unwrap_or_else(|| junqi_ai::progress::cores().min(4));
         junqi_ai::set_default_threads(threads);
     }
     match cmd.as_str() {

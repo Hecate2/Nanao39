@@ -15,9 +15,17 @@ use room::*;
 type Rooms = Arc<Mutex<HashMap<String, Room>>>;
 
 fn main() {
-    // One AI move may use every core. Games in different rooms are separate
-    // requests; this is the same default the CLI uses for interactive play.
-    junqi_ai::set_default_threads(junqi_ai::progress::cores());
+    // Cap a single AI decision at 4 threads: on M4 Pro the canonical 16-sample
+    // four-player decision was fastest at 4 threads (265 ms vs 420 ms at 14
+    // threads, measured with the CLI `speed` command). More rooms can still
+    // run concurrently without sharing the same process-level contention.
+    // JUNQI_THREADS overrides the cap for benchmarking or dedicated hosts.
+    let threads = std::env::var("JUNQI_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| junqi_ai::progress::cores().min(4));
+    junqi_ai::set_default_threads(threads);
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut host = "127.0.0.1".to_string();
     let mut port = 8420u16;
