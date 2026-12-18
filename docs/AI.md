@@ -2207,3 +2207,45 @@ JUNQI_THREADS=1 ./target/release/junqi-cli team --a pimc_s16 --b pimc_fast_d3_s4
   离线更好但公平对局更差，确认不采用大 d192 模型。
 - 更强护旗结构先验 `pimc_fast_s16_g256` vs `pimc_fast_s16`（guard 256 vs 128）：
   86-90-24 = **0.490**，中性，保持 guard 128。
+
+
+### 2026-12-18 补充二：默认搜索增量评估提速；人类布阵池设为四国默认（大幅增益）
+
+**搜索增量评估（已提交 `952d49d`）。** 默认权重只含子力、位置和护旗项，
+搜索现在沿节点携带 team 0 的 `(material, position, flag)` 分数，每步只更新
+起点/终点两格；遇到淘汰或触碰军旗/地雷时整盘重算（少见），非默认权重仍
+走原全盘扫描路径。`search::tests::incremental_eval_matches_slow_search`
+在随机四国局面上校验快/慢路径误差 < 0.002。`junqi-cli speed` 同机对比：
+四国默认 261-271 ms → **223-235 ms**（约 14%），两国 11.0 → 9.9 ms。
+
+**人类布阵池（已设四国默认）。** 从本地 1000 局人类四国棋谱（不入库）中
+提取每个座位 25 子初始阵型，按本方营地本地坐标 `(row,col)` 归一化；共
+2623 个去重阵型，均匀抽取 512 个写入 `models/layout-human.txt`（62 KB）。
+`junqi-ai` 的 `layout` 模块解析该文件，`PimcBot::layout` 对四国地图均匀抽
+一个模板并以 0.5 概率左右镜像；文件缺失时回退到原 `defensive_layout`。四国
+CLI `pimc` 与服务端 `with_belief` 默认加载（两国地图不受影响，历史别名不变）。
+
+公平 `--fair` 对照（唯一差异：A 用人类布阵池，B 用原 flag-defending 布局）：
+
+| 壳 | 种子 | 局数 | A 胜-和-负 | A 得分 |
+| --- | --- | --- | --- | --- |
+| fast d2s16 | 101 | 200 | 173-14-13 | **0.897** |
+| fast d2s16 | 777 | 200 | 179-11-10 | **0.920** |
+| 规范 d3s16 | 101 | 100 | 97-1-2 | **0.980** |
+| fast d2s16 | 202 | 40 | 33-2-5 | 0.887 |
+| 镜像（双方都用池） | 101 | 40 | 19-19-2 | 0.500 |
+
+注意：旧 `defensive_layout` 把司令/军长固定放在前线边列，且整盘信念模型
+正是在旧布局生成器的自对弈数据上训练的；换成多样化的人类阵型后，既提高
+己方阵型质量，也显著降低对手信念模型读子的准确率（分布外）。镜像对照
+0.500 说明没有规则/座位漏洞。这个margin 很大但仍合理：布局是暗棋信息集
+的一部分。后续若在人类布局分布上重训棋盘信念模型，镜像对抗的边际可能缩小；
+历史对照可继续用 `pimc_s16` / `pimc_fast_d3_s16`（不加载布阵池）。
+复现：
+
+```bash
+JUNQI_THREADS=1 ./target/release/junqi-cli team --a pimc_fast_s16_hl --b pimc_fast_s16 \
+  --games 200 --seed 101 --vis dark --jobs 14 --fair
+```
+
+新增测试：`human_layout_pool_round_trip_and_sample_is_valid`；tests 41+2+5。

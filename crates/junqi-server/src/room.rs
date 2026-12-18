@@ -1,6 +1,6 @@
 //! One game room: seats, layouts, the live game and bot moves.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use junqi_ai::belief::BeliefModel;
 use junqi_ai::{Bot, GreedyBot, PimcBot, Weights, DEFAULT_BELIEF_GUARD};
@@ -9,8 +9,18 @@ use junqi_core::*;
 /// Load the trained hidden-piece belief models if they are next to the server.
 /// The four-player board gets its own model when present and otherwise falls
 /// back to the shared one; without either file the bot uses the plain search.
+fn human_layout_pool() -> Option<Arc<junqi_ai::LayoutPool>> {
+    static POOL: OnceLock<Option<Arc<junqi_ai::LayoutPool>>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let text = std::fs::read_to_string("models/layout-human.txt").ok()?;
+        junqi_ai::load_layout_pool(&text).map(Arc::new)
+    })
+    .clone()
+}
+
 fn with_belief(mut b: PimcBot) -> PimcBot {
     b.belief_guard = DEFAULT_BELIEF_GUARD;
+    b.layout_pool = human_layout_pool();
     // Two-player map: the conditional-softmax per-piece model, which beat the
     // old unconditional default head to head (0.540 in canonical shell games).
     if let Ok(text) = std::fs::read_to_string("models/belief-cond-two.txt") {

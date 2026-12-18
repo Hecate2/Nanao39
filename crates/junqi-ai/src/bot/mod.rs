@@ -17,7 +17,7 @@ mod report;
 mod search;
 
 pub use basic::{shuffle_penalty, Bot, GreedyBot, RandomBot};
-pub use layout::layout_score;
+pub use layout::{layout_score, load_layout_pool, LayoutPool};
 pub use report::{DecisionReport, MoveEval, TargetPreview};
 pub use search::Decide;
 use search::score_samples;
@@ -167,6 +167,9 @@ pub struct PimcBot {
     pub setup_strength: f32,
     /// How many opening layouts to sample before keeping the best.
     pub layout_tries: u32,
+    /// Optional pool of human four-player layouts (local camp cells). When
+    /// set, `layout` samples one template (and mirrors it with p=0.5).
+    pub layout_pool: Option<Arc<LayoutPool>>,
     /// Temperature for sampling among layout candidates. 0 = always take the
     /// best (deterministic, and thus predictable); higher = softmax sampling
     /// that keeps a mix of strong layouts so the opponent cannot learn a fixed
@@ -279,6 +282,7 @@ impl PimcBot {
             setup_prior: None,
             setup_strength: 0.0,
             layout_tries: 5,
+            layout_pool: None,
             layout_temp: 0.0,
             conceal: 0.0,
             policy_temp: 0.0,
@@ -792,6 +796,13 @@ impl Bot for PimcBot {
 
     /// Sample a few layouts and keep the one with the best structure.
     fn layout(&mut self, b: &Board, seat: u8, rng: &mut Rng) -> Vec<(u32, u8)> {
+        if b.kind == MapKind::Four {
+            if let Some(pool) = &self.layout_pool {
+                if !pool.is_empty() {
+                    return layout::sample_layout_pool(pool, b, seat, rng);
+                }
+            }
+        }
         if self.fixed_layout {
             return junqi_core::heuristic_layout(b, seat, rng, 1);
         }

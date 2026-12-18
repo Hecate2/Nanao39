@@ -23,7 +23,7 @@ pub use audit::{
     SeatProfile, SideProfile,
 };
 pub use bot::{
-    layout_score, set_default_threads, Bot, Decide, DecisionReport, GreedyBot, MoveEval,
+    layout_score, load_layout_pool, set_default_threads, Bot, Decide, DecisionReport, GreedyBot, MoveEval,LayoutPool,
     PimcBot, RandomBot, TargetPreview, DEFAULT_BELIEF_GUARD,
 };
 pub use eval::{eval, quick_value, terms, Terms, Weights};

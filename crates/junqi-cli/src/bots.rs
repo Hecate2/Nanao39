@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use junqi_ai::*;
 
@@ -31,6 +31,19 @@ pub(crate) fn belief_model_four() -> Option<Arc<BeliefModel>> {
         return None;
     }
     load_model("models/belief-four.txt")
+}
+
+
+/// Cached pool of human four-player opening layouts. The file is derived from
+/// the local human game corpus; without it the bot falls back to the
+/// flag-defending generator.
+pub(crate) fn human_layout_pool() -> Option<Arc<LayoutPool>> {
+    static POOL: OnceLock<Option<Arc<LayoutPool>>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let text = std::fs::read_to_string("models/layout-human.txt").ok()?;
+        load_layout_pool(&text).map(Arc::new)
+    })
+    .clone()
 }
 
 /// Attach the map-specific belief models if present (four-player falls back
@@ -155,6 +168,21 @@ pub(crate) fn canonical_board_file(
     beta: f32,
     board4: Option<&str>,
 ) -> Box<dyn Bot> {
+    canonical_board_file_layout(seed, depth_four, samples_four, lr, guard, flag_mine, pow, beta, board4, false)
+}
+
+pub(crate) fn canonical_board_file_layout(
+    seed: u64,
+    depth_four: u32,
+    samples_four: u32,
+    lr: f32,
+    guard: f32,
+    flag_mine: bool,
+    pow: f32,
+    beta: f32,
+    board4: Option<&str>,
+    human_layout: bool,
+) -> Box<dyn Bot> {
     let mut b = PimcBot::new(seed, Weights::default(), 3, 8);
     b.depth_four = depth_four;
     b.samples_four = samples_four;
@@ -170,6 +198,9 @@ pub(crate) fn canonical_board_file(
     b.belief_flag_mine = flag_mine;
     b.belief_pow = pow;
     b.world_beta = beta;
+    if human_layout {
+        b.layout_pool = human_layout_pool();
+    }
     Box::new(b)
 }
 
@@ -340,6 +371,10 @@ pub(crate) fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
                 &std::env::var("JUNQI_BOARD4").unwrap_or_else(|_| "models/board-four.txt".into()),
             );
             b.belief_joint = b.board_four.is_none();
+            // Human opening layouts (four-player): fair canonical 100 games
+            // 97-1-2 = 0.980 vs the flag-defending generator; fast s16 fair
+            // 173-14-13 = 0.897 (seed 101) and 179-11-10 = 0.920 (seed 777).
+            b.layout_pool = human_layout_pool();
             Box::new(b)
         }
         // The pre-board four-player default: canonical shell, `belief-mid`, no
@@ -774,10 +809,12 @@ pub(crate) fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
         // per game than the d3s4 default). Tags after `pimc_fast`:
         // `_fm`, `_lr<percent>`, `_g<guard>`, `_pt<percent>`, `_wb<percent>`.
         k if k == "pimc_fast" || k.starts_with("pimc_fast_") => {
-            let (mut lr, mut guard, mut fm, mut pow, mut beta, mut samples, mut alt, mut per, mut depth) =
-                (1.0f32, DEFAULT_BELIEF_GUARD, false, 0.0f32, 0.0f32, 4u32, false, 0u8, 2u32);
+            let (mut lr, mut guard, mut fm, mut pow, mut beta, mut samples, mut alt, mut per, mut depth, mut hl) =
+                (1.0f32, DEFAULT_BELIEF_GUARD, false, 0.0f32, 0.0f32, 4u32, false, 0u8, 2u32, false);
             for tag in k[9..].split('_').filter(|s| !s.is_empty()) {
-                if tag == "fm" {
+                if tag == "hl" {
+                    hl = true;
+                } else if tag == "fm" {
                     fm = true;
                 } else if tag == "alt" {
                     alt = true;
@@ -803,7 +840,7 @@ pub(crate) fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
                 four_per_piece_bot(seed, depth, samples, lr, guard, fm, pow, beta, per == 2)
             } else {
                 let alt_path = alt.then(alt_board_path);
-                canonical_board_file(seed, depth, samples, lr, guard, fm, pow, beta, alt_path.as_deref())
+                canonical_board_file_layout(seed, depth, samples, lr, guard, fm, pow, beta, alt_path.as_deref(), hl)
             }
         }
         // Posterior temperature: prior weight ∝ p^(percent/100).
