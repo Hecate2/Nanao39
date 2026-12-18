@@ -221,6 +221,7 @@ pub(crate) fn four_per_piece_bot(
     pow: f32,
     beta: f32,
     cond: bool,
+    human_layout: bool,
 ) -> Box<dyn Bot> {
     let mut b = PimcBot::new(seed, Weights::default(), 3, 8);
     b.depth_four = depth_four;
@@ -837,7 +838,7 @@ pub(crate) fn make(kind: &str, seed: u64) -> Box<dyn Bot> {
                 }
             }
             if per > 0 {
-                four_per_piece_bot(seed, depth, samples, lr, guard, fm, pow, beta, per == 2)
+                four_per_piece_bot(seed, depth, samples, lr, guard, fm, pow, beta, per == 2, hl)
             } else {
                 let alt_path = alt.then(alt_board_path);
                 canonical_board_file_layout(seed, depth, samples, lr, guard, fm, pow, beta, alt_path.as_deref(), hl)
