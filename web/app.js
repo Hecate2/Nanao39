@@ -26,7 +26,7 @@ const S = {
   setup: null, setupMode: false, swapIdx: null, setupMsg: "",
   busy: false,
   review: false, reviewPly: 0, reviewTimer: 0,
-  marks: {}, marksByPly: {}, markEdit: null, markSize: 3,
+  marks: {}, marksByPly: {}, markEdit: null, markSize: 3, autoMarked: false,
   anim: null, animRAF: 0, pollTimer: 0,
 };
 
@@ -67,6 +67,38 @@ function toast(msg, bad) {
 /* ---------- local marks ---------- */
 
 function marksKey() { return `junqi.marks.${S.room || ""}`; }
+function autoMarkKey() { return `junqi.autoMark.${S.room || ""}`; }
+
+function autoMarkDone() {
+  if (!S.room) return false;
+  try { return localStorage.getItem(autoMarkKey()) === "1"; } catch (e) { return false; }
+}
+
+/** At ply 0, mark every hidden enemy front-row piece (and the ally's in dark
+ *  mode) with "!". Bombs cannot be placed on the front row, so these pieces
+ *  are definitely not bombs. Runs once per room; the marks then follow the
+ *  pieces through normal mark updates. */
+function autoMarkFirstRow(st) {
+  if (S.autoMarked || !S.room || !st || st.phase !== "playing" || st.ply !== 0) return;
+  S.autoMarked = true;
+  const ally = st.vis === "ally" && S.viewer >= 0 && st.teams;
+  let added = false;
+  for (const n of st.nodes || []) {
+    if (n.c || n.o === S.viewer) continue;
+    if (ally && st.teams[n.o] === st.teams[S.viewer]) continue;
+    const info = nodeInfo(n.id);
+    if (!info || info.row !== 1) continue;
+    if (!S.marks[n.id]) {
+      S.marks[n.id] = { t: "!", s: 3 };
+      added = true;
+    }
+  }
+  if (added) {
+    S.marksByPly[0] = cloneMarks(S.marks);
+    persistMarks();
+  }
+  try { localStorage.setItem(autoMarkKey(), "1"); } catch (e) {}
+}
 
 function cloneMarks(m) {
   const out = {};
@@ -995,6 +1027,7 @@ function applyLive(st) {
   if (S.review) { updateReplayCard(); return; }
   syncSetup(st);
   if (!old || old.ply !== st.ply) updateMarks(old, st);
+  autoMarkFirstRow(st);
   let anim = null;
   if (!S.anim && old && st.ply === old.ply + 1 && st.ply > 0) {
     const ev = (st.events || []).find(e => e.ply === st.ply);
@@ -1074,6 +1107,7 @@ function resetRoomState() {
   S.reviewPly = 0;
   closeMark();
   loadMarks();
+  S.autoMarked = autoMarkDone();
 }
 
 async function createRoom() {
